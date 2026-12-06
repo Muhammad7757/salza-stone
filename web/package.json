@@ -1,0 +1,27 @@
+{
+  "name": "salza-stone-web-erp",
+  "private": true,
+  "version": "0.1.0",
+  "description": "SALZA STONE Web ERP Foundation (Phase 3C-2)",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/membership.test.js test/readRepository.test.js test/emulatorSafety.test.js test/twoWaySync.test.js test/historicalMigration.test.js",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "firebase": "^11.4.0",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}

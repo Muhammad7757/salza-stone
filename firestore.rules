@@ -1,0 +1,513 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // --- 1. CORE AUTHENTICATION & MEMBERSHIP HELPERS ---
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function getOrgDoc(orgId) {
+      return get(/databases/$(database)/documents/organizations/$(orgId)).data;
+    }
+
+    function getMemberPath(orgId, uid) {
+      return /databases/$(database)/documents/organizations/$(orgId)/members/$(uid);
+    }
+
+    function isMember(orgId) {
+      return isAuthenticated()
+        && exists(getMemberPath(orgId, request.auth.uid))
+        && get(getMemberPath(orgId, request.auth.uid)).data.isActive == true;
+    }
+
+    function getMemberData(orgId) {
+      return get(getMemberPath(orgId, request.auth.uid)).data;
+    }
+
+    function getRole(orgId) {
+      return getMemberData(orgId).role;
+    }
+
+    function isAdmin(orgId) {
+      return isMember(orgId) && getRole(orgId) == 'ADMIN';
+    }
+
+    function isManager(orgId) {
+      return isMember(orgId) && getRole(orgId) == 'MANAGER';
+    }
+
+    function isStaff(orgId) {
+      return isMember(orgId) && getRole(orgId) == 'STAFF';
+    }
+
+    function isAdminOrManager(orgId) {
+      let r = getRole(orgId);
+      return isMember(orgId) && (r == 'ADMIN' || r == 'MANAGER');
+    }
+
+    function isRootOwner(orgId, targetUid) {
+      return targetUid == getOrgDoc(orgId).ownerUid;
+    }
+
+    function isCallerRootOwner(orgId) {
+      return isAuthenticated() && request.auth.uid == getOrgDoc(orgId).ownerUid;
+    }
+
+    function isVerifiedRootOwner(orgId) {
+      return isAdmin(orgId) && isCallerRootOwner(orgId);
+    }
+
+    function hasValidIdempotencyAndVersion() {
+      return request.resource.data.keys().hasAll(['idempotencyKey', 'version'])
+        && request.resource.data.idempotencyKey is string
+        && request.resource.data.idempotencyKey.size() > 0
+        && request.resource.data.version is int
+        && request.resource.data.version >= 1;
+    }
+
+    function isValidVersionIncrement() {
+      return request.resource.data.version is int
+        && request.resource.data.version == resource.data.version + 1;
+    }
+
+    // --- 2. ORGANIZATIONS ROOT ---
+
+    match /organizations/{orgId} {
+      allow read: if isMember(orgId);
+      // Organization bootstrap happens via Firebase Console / Cloud IAM only
+      allow create: if false;
+      allow update: if isCallerRootOwner(orgId)
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.orgId == resource.data.orgId;
+      allow delete: if false;
+
+      // --- 3. MEMBERS SUBCOLLECTION ---
+
+      match /members/{targetUid} {
+        allow read: if isMember(orgId);
+
+        allow create: if isAdmin(orgId)
+          && request.resource.data.keys().hasAll(['uid', 'email', 'role', 'isActive', 'assignedAt', 'version', 'idempotencyKey'])
+          && request.resource.data.uid == targetUid
+          && request.resource.data.role in ['ADMIN', 'MANAGER', 'STAFF']
+          && (request.resource.data.role != 'ADMIN' || isCallerRootOwner(orgId))
+          && hasValidIdempotencyAndVersion();
+
+        allow update: if isAdmin(orgId)
+          && isValidVersionIncrement()
+          // Root Owner membership record is permanently immutable against modification:
+          && !isRootOwner(orgId, targetUid)
+          && request.resource.data.uid == resource.data.uid
+          // Only the Root Owner can modify ANY property (including isActive or role) of an existing ADMIN:
+          && (resource.data.role != 'ADMIN' || isCallerRootOwner(orgId))
+          // Prevent self-promotion: caller cannot modify their own role:
+          && (request.auth.uid != targetUid || request.resource.data.role == resource.data.role)
+          // Only Root Owner can assign or remove ADMIN role:
+          && (request.resource.data.role == resource.data.role || isCallerRootOwner(orgId))
+          && request.resource.data.role in ['ADMIN', 'MANAGER', 'STAFF']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'role', 'isActive', 'displayName', 'assignedAt', 'version', 'idempotencyKey', 'updatedAt'
+          ]);
+
+        allow delete: if false; // Soft-deactivation via isActive: false only
+      }
+
+      // --- 4. RAW BLOCKS: OPERATIONAL (STAFF READ/UPDATE) ---
+
+      match /raw_blocks/{blockNum} {
+        allow read: if isMember(orgId);
+
+        allow create: if isAdminOrManager(orgId)
+          && hasValidIdempotencyAndVersion()
+          && !request.resource.data.keys().hasAny([
+            'supplierName', 'ratePerTon', 'purchaseCost', 'freightCost', 'totalLandedCost',
+            'cuttingCost', 'additionalCuttingCharges', 'totalProductionCost', 'costPerSqft',
+            'saleAmount', 'buyerName', 'provisionalRate'
+          ])
+          && request.resource.data.weightTons is number
+          && (
+            (
+              request.resource.data.cuttingStatus in ['RAW', 'PROCESSING', 'IN_CUTTING', 'SLICED', 'SOLD_RAW']
+              && request.resource.data.purchaseStatus in ['FINALIZED', 'PENDING_RATE', 'FINALIZED_LATER']
+              && request.resource.data.weightTons > 0
+            ) || (
+              isVerifiedRootOwner(orgId)
+              && request.resource.data.cuttingStatus in ['RAW', 'PROCESSING', 'IN_CUTTING', 'SLICED', 'SOLD_RAW', 'REVERSED']
+              && request.resource.data.purchaseStatus in ['FINALIZED', 'PENDING_RATE', 'FINALIZED_LATER', 'REVISED', 'REVERSED']
+              && (request.resource.data.weightTons > 0 || request.resource.data.cuttingStatus == 'REVERSED')
+            )
+          );
+
+        allow update: if isMember(orgId)
+          && isValidVersionIncrement()
+          && request.resource.data.blockNumber == resource.data.blockNumber
+          && request.resource.data.cuttingStatus in ['RAW', 'PROCESSING', 'IN_CUTTING', 'SLICED', 'SOLD_RAW', 'REVERSED']
+          && request.resource.data.purchaseStatus in ['FINALIZED', 'PENDING_RATE', 'FINALIZED_LATER', 'REVISED', 'REVERSED']
+          // Cannot regress purchaseStatus from FINALIZED back to PENDING_RATE or FINALIZED_LATER:
+          && (resource.data.purchaseStatus != 'FINALIZED' || request.resource.data.purchaseStatus in ['FINALIZED', 'REVISED', 'REVERSED'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'cuttingStatus', 'cuttingCompany', 'notes', 'producedSqft', 'vehicleNumber',
+            'purchaseStatus', 'weightTons', 'auditHistoryJson', 'version', 'idempotencyKey', 'updatedAt'
+          ])
+          && request.resource.data.weightTons is number
+          && (request.resource.data.weightTons > 0 || request.resource.data.cuttingStatus == 'REVERSED')
+          && (
+            request.resource.data.weightTons == resource.data.weightTons
+            || (!isStaff(orgId) && resource.data.cuttingStatus in ['RAW', 'PROCESSING', 'IN_CUTTING'])
+          )
+          // STAFF cannot alter purchaseStatus, auditHistoryJson, or mark blocks REVERSED
+          && (!isStaff(orgId) || (
+            request.resource.data.purchaseStatus == resource.data.purchaseStatus
+            && (!('auditHistoryJson' in request.resource.data.diff(resource.data).affectedKeys()))
+            && request.resource.data.cuttingStatus != 'REVERSED'
+          ))
+          // Status progression: cannot revert from SLICED, SOLD_RAW, or REVERSED back to RAW
+          && (resource.data.cuttingStatus != 'SLICED' || request.resource.data.cuttingStatus in ['SLICED', 'REVERSED'])
+          && (resource.data.cuttingStatus != 'SOLD_RAW' || request.resource.data.cuttingStatus in ['SOLD_RAW', 'REVERSED'])
+          && (resource.data.cuttingStatus != 'REVERSED' || request.resource.data.cuttingStatus == 'REVERSED');
+
+        allow delete: if isAdmin(orgId);
+      }
+
+      // --- 5. RAW BLOCKS: FINANCIAL COMPANION (ADMIN/MANAGER ONLY) ---
+
+      match /raw_block_financials/{blockNum} {
+        allow read: if isAdminOrManager(orgId);
+
+        allow create: if isAdminOrManager(orgId)
+          && hasValidIdempotencyAndVersion();
+
+        allow update: if isAdminOrManager(orgId)
+          && isValidVersionIncrement()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'supplierName', 'ratePerTon', 'purchaseCost', 'freightCost', 'totalLandedCost',
+            'cuttingCost', 'additionalCuttingCharges', 'totalProductionCost', 'costPerSqft',
+            'saleAmount', 'buyerName', 'provisionalRate', 'version', 'idempotencyKey', 'updatedAt'
+          ]);
+
+        allow delete: if isAdmin(orgId);
+      }
+
+      // --- 6. FINISHED SLABS: OPERATIONAL (STAFF READ/UPDATE) ---
+
+      match /finished_slabs/{slabId} {
+        allow read: if isMember(orgId);
+
+        allow create: if isMember(orgId)
+          && hasValidIdempotencyAndVersion()
+          && !request.resource.data.keys().hasAny(['costPerSqft', 'sellingRatePerSqft', 'totalValuation'])
+          && request.resource.data.totalSqft is number
+          && request.resource.data.soldSqft is number && request.resource.data.soldSqft >= 0
+          && request.resource.data.availableSqft is number && request.resource.data.availableSqft >= 0
+          && request.resource.data.soldSqft <= (request.resource.data.totalSqft + 0.01)
+          && (request.resource.data.availableSqft + request.resource.data.soldSqft - request.resource.data.totalSqft) >= -0.01
+          && (request.resource.data.availableSqft + request.resource.data.soldSqft - request.resource.data.totalSqft) <= 0.01
+          && request.resource.data.quantityPieces is int && request.resource.data.quantityPieces >= 0
+          && (
+            (
+              isVerifiedRootOwner(orgId)
+              && request.resource.data.status in ['IN_STOCK', 'PARTIALLY_SOLD', 'SOLD_OUT', 'REVERSED']
+              && (request.resource.data.totalSqft > 0 || request.resource.data.status == 'REVERSED')
+            ) || (
+              request.resource.data.totalSqft > 0
+              && request.resource.data.soldSqft == 0
+              && request.resource.data.status == 'IN_STOCK'
+            )
+          );
+
+        allow update: if isMember(orgId)
+          && isValidVersionIncrement()
+          && request.resource.data.slabId == resource.data.slabId
+          && request.resource.data.blockNumber == resource.data.blockNumber
+          && request.resource.data.totalSqft == resource.data.totalSqft
+          // quantityPieces must be an integer and non-negative
+          && request.resource.data.quantityPieces is int && request.resource.data.quantityPieces >= 0
+          // STAFF can only update physical lot notes or count adjustments; cannot manipulate sold/available sqft directly
+          && (!isStaff(orgId) || request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'quantityPieces', 'notes', 'version', 'idempotencyKey', 'updatedAt'
+          ]))
+          // Admin/Manager update allowed fields (e.g. sale allocations or status):
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'quantityPieces', 'soldSqft', 'availableSqft', 'status', 'notes', 'version', 'idempotencyKey', 'updatedAt'
+          ])
+          && request.resource.data.soldSqft is number && request.resource.data.soldSqft >= 0
+          && request.resource.data.availableSqft is number && request.resource.data.availableSqft >= 0
+          && request.resource.data.soldSqft <= (request.resource.data.totalSqft + 0.01)
+          && (request.resource.data.availableSqft + request.resource.data.soldSqft - request.resource.data.totalSqft) >= -0.01
+          && (request.resource.data.availableSqft + request.resource.data.soldSqft - request.resource.data.totalSqft) <= 0.01
+          && (
+            request.resource.data.status in ['IN_STOCK', 'PARTIALLY_SOLD', 'SOLD_OUT']
+            || (isAdminOrManager(orgId) && request.resource.data.status == 'REVERSED')
+          );
+
+        allow delete: if isAdmin(orgId);
+      }
+
+      // --- 7. FINISHED SLABS: FINANCIAL COMPANION (ADMIN/MANAGER ONLY) ---
+
+      match /finished_slab_financials/{slabId} {
+        allow read: if isAdminOrManager(orgId);
+
+        allow create: if isAdminOrManager(orgId)
+          && hasValidIdempotencyAndVersion();
+
+        allow update: if isAdminOrManager(orgId)
+          && isValidVersionIncrement()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'costPerSqft', 'sellingRatePerSqft', 'totalValuation', 'version', 'idempotencyKey', 'updatedAt'
+          ]);
+
+        allow delete: if isAdmin(orgId);
+      }
+
+      // --- 8. CUTTING RECORDS ---
+
+      match /cutting_records/{recordId} {
+        allow read: if isMember(orgId);
+
+        allow create: if isMember(orgId)
+          && hasValidIdempotencyAndVersion()
+          && request.resource.data.status in ['DISPATCHED', 'PROCESSING', 'PARTIAL', 'COMPLETED', 'REVERSED']
+          && (request.resource.data.status != 'REVERSED' || isVerifiedRootOwner(orgId))
+          && request.resource.data.producedSqft is number && request.resource.data.producedSqft >= 0
+          && request.resource.data.wasteTons is number && request.resource.data.wasteTons >= 0
+          && request.resource.data.wastageSqft is number && request.resource.data.wastageSqft >= 0
+          // STAFF dispatching block or recording yield must have zero financial charge fields
+          && (!isStaff(orgId) || (
+            request.resource.data.cutterCharges == 0 &&
+            request.resource.data.bladeCharges == 0 &&
+            request.resource.data.laborCharges == 0 &&
+            request.resource.data.loadingUnloadingCharges == 0 &&
+            request.resource.data.transportCharges == 0 &&
+            request.resource.data.totalCuttingCost == 0 &&
+            request.resource.data.paidAmount == 0
+          ));
+
+        allow update: if isMember(orgId)
+          && isValidVersionIncrement()
+          && (!('recordId' in resource.data) || request.resource.data.recordId == resource.data.recordId)
+          && (!('id' in resource.data) || request.resource.data.id == resource.data.id)
+          && request.resource.data.status in ['DISPATCHED', 'PROCESSING', 'PARTIAL', 'COMPLETED', 'REVERSED']
+          && (!isStaff(orgId) || request.resource.data.status != 'REVERSED')
+          && request.resource.data.producedSqft is number && request.resource.data.producedSqft >= 0
+          && request.resource.data.wasteTons is number && request.resource.data.wasteTons >= 0
+          && request.resource.data.wastageSqft is number && request.resource.data.wastageSqft >= 0
+          // STAFF can only update production yield fields:
+          && (!isStaff(orgId) || request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'producedSqft', 'wasteTons', 'wastageSqft', 'completionDateString', 'status', 'notes',
+            'version', 'idempotencyKey', 'updatedAt'
+          ]))
+          // Admin/Manager can update both production and financial charge fields (and dispatchWeightTons):
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'producedSqft', 'wasteTons', 'wastageSqft', 'completionDateString', 'status', 'notes',
+            'dispatchWeightTons', 'cutterCharges', 'cuttingRatePerTon', 'bladeCharges', 'laborCharges',
+            'loadingUnloadingCharges', 'transportCharges', 'totalCuttingCost', 'paidAmount',
+            'version', 'idempotencyKey', 'updatedAt'
+          ])
+          && (!('dispatchWeightTons' in request.resource.data) || (request.resource.data.dispatchWeightTons is number && request.resource.data.dispatchWeightTons > 0))
+          && (!('cutterCharges' in request.resource.data) || (request.resource.data.cutterCharges is number && request.resource.data.cutterCharges >= 0))
+          && (!('bladeCharges' in request.resource.data) || (request.resource.data.bladeCharges is number && request.resource.data.bladeCharges >= 0))
+          && (!('laborCharges' in request.resource.data) || (request.resource.data.laborCharges is number && request.resource.data.laborCharges >= 0))
+          && (!('loadingUnloadingCharges' in request.resource.data) || (request.resource.data.loadingUnloadingCharges is number && request.resource.data.loadingUnloadingCharges >= 0))
+          && (!('transportCharges' in request.resource.data) || (request.resource.data.transportCharges is number && request.resource.data.transportCharges >= 0))
+          && (!('totalCuttingCost' in request.resource.data) || (request.resource.data.totalCuttingCost is number && request.resource.data.totalCuttingCost >= 0))
+          && (!('paidAmount' in request.resource.data) || (request.resource.data.paidAmount is number && request.resource.data.paidAmount >= 0));
+
+        allow delete: if isAdmin(orgId);
+      }
+
+      // --- 8b. CUTTING RECORDS: FINANCIAL COMPANION (ADMIN/MANAGER ONLY) ---
+
+      match /cutting_record_financials/{recordId} {
+        allow read: if isAdminOrManager(orgId);
+
+        allow create: if isAdminOrManager(orgId)
+          && hasValidIdempotencyAndVersion()
+          && request.resource.data.keys().hasAll([
+            'id', 'recordId', 'blockNumber', 'cutterCharges', 'cuttingRatePerTon',
+            'bladeCharges', 'laborCharges', 'loadingUnloadingCharges',
+            'transportCharges', 'totalCuttingCost', 'paidAmount', 'version', 'idempotencyKey'
+          ])
+          && request.resource.data.id == recordId
+          && request.resource.data.recordId == recordId
+          && request.resource.data.cutterCharges is number && request.resource.data.cutterCharges >= 0
+          && request.resource.data.cuttingRatePerTon is number && request.resource.data.cuttingRatePerTon >= 0
+          && request.resource.data.bladeCharges is number && request.resource.data.bladeCharges >= 0
+          && request.resource.data.laborCharges is number && request.resource.data.laborCharges >= 0
+          && request.resource.data.loadingUnloadingCharges is number && request.resource.data.loadingUnloadingCharges >= 0
+          && request.resource.data.transportCharges is number && request.resource.data.transportCharges >= 0
+          && request.resource.data.totalCuttingCost is number && request.resource.data.totalCuttingCost >= 0
+          && request.resource.data.paidAmount is number && request.resource.data.paidAmount >= 0;
+
+        allow update: if isAdminOrManager(orgId)
+          && isValidVersionIncrement()
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.recordId == resource.data.recordId
+          && request.resource.data.blockNumber == resource.data.blockNumber
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'cutterCharges', 'cuttingRatePerTon', 'bladeCharges', 'laborCharges',
+            'loadingUnloadingCharges', 'transportCharges', 'totalCuttingCost',
+            'paidAmount', 'version', 'idempotencyKey', 'updatedAt'
+          ])
+          && (!('cutterCharges' in request.resource.data) || (request.resource.data.cutterCharges is number && request.resource.data.cutterCharges >= 0))
+          && (!('cuttingRatePerTon' in request.resource.data) || (request.resource.data.cuttingRatePerTon is number && request.resource.data.cuttingRatePerTon >= 0))
+          && (!('bladeCharges' in request.resource.data) || (request.resource.data.bladeCharges is number && request.resource.data.bladeCharges >= 0))
+          && (!('laborCharges' in request.resource.data) || (request.resource.data.laborCharges is number && request.resource.data.laborCharges >= 0))
+          && (!('loadingUnloadingCharges' in request.resource.data) || (request.resource.data.loadingUnloadingCharges is number && request.resource.data.loadingUnloadingCharges >= 0))
+          && (!('transportCharges' in request.resource.data) || (request.resource.data.transportCharges is number && request.resource.data.transportCharges >= 0))
+          && (!('totalCuttingCost' in request.resource.data) || (request.resource.data.totalCuttingCost is number && request.resource.data.totalCuttingCost >= 0))
+          && (!('paidAmount' in request.resource.data) || (request.resource.data.paidAmount is number && request.resource.data.paidAmount >= 0));
+
+        allow delete: if isAdmin(orgId);
+      }
+
+      // --- 9. TRANSACTIONS (VOUCHERS & INVOICES) ---
+
+      match /transactions/{txnId} {
+        allow read: if isAdminOrManager(orgId);
+
+        allow create: if isAdminOrManager(orgId)
+          && hasValidIdempotencyAndVersion()
+          && request.resource.data.keys().hasAll(['id', 'date', 'type', 'amount', 'isReversed'])
+          && request.resource.data.id == txnId
+          && request.resource.data.isReversed is bool
+          && (request.resource.data.isReversed == false || isVerifiedRootOwner(orgId))
+          && (
+            !('purchaseStatus' in request.resource.data)
+            || request.resource.data.purchaseStatus in ['FINALIZED', 'PENDING_RATE', 'FINALIZED_LATER', 'REVISED', 'REVERSED']
+          )
+          && (
+            request.resource.data.type != 'PURCHASE'
+            || (
+              'purchaseStatus' in request.resource.data
+              && request.resource.data.purchaseStatus in ['FINALIZED', 'PENDING_RATE', 'FINALIZED_LATER', 'REVISED', 'REVERSED']
+            )
+          );
+
+        allow update: if isAdminOrManager(orgId)
+          && isValidVersionIncrement()
+          // Core financial terms and purchase terms are permanently immutable:
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.date == resource.data.date
+          && request.resource.data.type == resource.data.type
+          && (!('partyName' in resource.data) || request.resource.data.partyName == resource.data.partyName)
+          && request.resource.data.amount == resource.data.amount
+          && (!('cashAccountId' in resource.data) || request.resource.data.cashAccountId == resource.data.cashAccountId)
+          // Reversals cannot be undone:
+          && (!resource.data.isReversed || request.resource.data.isReversed == true)
+          // Exact whitelist of allowed workflow update fields (payment settlement, reversals, notes, idempotency):
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'paidAmount', 'paymentStatus', 'notes', 'isReversed', 'reversalOfTxnId',
+            'version', 'idempotencyKey', 'updatedAt'
+          ]);
+
+        // Transactions are never hard-deleted (reversal vouchers used exclusively)
+        allow delete: if false;
+      }
+
+      // --- 10. JOURNAL ENTRIES (DOUBLE-ENTRY HEADERS) ---
+
+      match /journal_entries/{entryId} {
+        allow read: if isAdminOrManager(orgId);
+        allow create: if isAdminOrManager(orgId)
+          && hasValidIdempotencyAndVersion()
+          && request.resource.data.keys().hasAll(['id', 'transactionId', 'date', 'reference']);
+        allow update: if false; // Immutable once posted
+        allow delete: if false; // Deletion permanently blocked
+      }
+
+      // --- 11. JOURNAL LINES (DEBIT / CREDIT LINES) ---
+
+      match /journal_lines/{lineId} {
+        allow read: if isAdminOrManager(orgId);
+        allow create: if isAdminOrManager(orgId)
+          && hasValidIdempotencyAndVersion()
+          && request.resource.data.keys().hasAll(['id', 'journalEntryId', 'accountId', 'debit', 'credit'])
+          && request.resource.data.debit is number && request.resource.data.debit >= 0
+          && request.resource.data.credit is number && request.resource.data.credit >= 0;
+        allow update: if false; // Immutable once posted
+        allow delete: if false; // Deletion permanently blocked
+      }
+
+      // --- 12. CHART OF ACCOUNTS ---
+
+      match /accounts/{accountId} {
+        allow read: if isAdminOrManager(orgId);
+        allow create: if isAdminOrManager(orgId)
+          && hasValidIdempotencyAndVersion()
+          && request.resource.data.keys().hasAll(['id', 'code', 'name', 'category', 'subCategory', 'isSystem', 'isActive'])
+          && request.resource.data.id == accountId;
+        allow update: if isAdminOrManager(orgId)
+          && isValidVersionIncrement()
+          // Core code, classification, and openingBalance are permanently immutable:
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.code == resource.data.code
+          && request.resource.data.category == resource.data.category
+          && request.resource.data.subCategory == resource.data.subCategory
+          && request.resource.data.isSystem == resource.data.isSystem
+          && request.resource.data.openingBalance == resource.data.openingBalance
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name', 'isActive', 'partyType', 'version', 'idempotencyKey', 'updatedAt'
+          ]);
+        allow delete: if isAdmin(orgId) && resource.data.isSystem == false;
+      }
+
+      // --- 13. MASTER CATALOGS ---
+
+      match /stone_colors/{colorDocId} {
+        allow read: if isMember(orgId);
+        allow create: if isAdminOrManager(orgId) && hasValidIdempotencyAndVersion();
+        allow update: if isAdminOrManager(orgId) && isValidVersionIncrement();
+        allow delete: if isAdmin(orgId);
+      }
+
+      match /slab_widths/{widthDocId} {
+        allow read: if isMember(orgId);
+        allow create: if isAdminOrManager(orgId) && hasValidIdempotencyAndVersion();
+        allow update: if isAdminOrManager(orgId) && isValidVersionIncrement();
+        allow delete: if isAdmin(orgId);
+      }
+
+      // --- 14. AUDIT LOGS ---
+
+      match /audit_logs/{logDocId} {
+        allow read: if isAdminOrManager(orgId);
+
+        allow create: if (
+          isMember(orgId)
+          && request.resource.data.authorUid == request.auth.uid
+          && request.resource.data.authorEmail == request.auth.token.email
+          && request.resource.data.timestamp is timestamp
+          && request.resource.data.timestamp <= request.time
+          && request.resource.data.keys().hasAll(['idempotencyKey', 'action', 'details', 'timestamp', 'authorUid', 'authorEmail'])
+          // STAFF cannot forge financial or administrative audit actions:
+          && (!isStaff(orgId) || request.resource.data.action in [
+            'BLOCK_DISPATCHED', 'CUTTING_COMPLETED', 'SLAB_INVENTORY_ADJUSTED', 'YARD_NOTE_ADDED', 'INVENTORY_CHECK'
+          ])
+        ) || (
+          isVerifiedRootOwner(orgId)
+          && hasValidIdempotencyAndVersion()
+          && request.resource.data.keys().hasAll([
+            'idempotencyKey', 'action', 'details', 'timestamp',
+            'historicalTimestampMs', 'isMigratedHistoricalLog', 'migrationActorUid', 'migrationActorEmail'
+          ])
+          && request.resource.data.isMigratedHistoricalLog == true
+          && request.resource.data.migrationActorUid == request.auth.uid
+          && request.resource.data.migrationActorEmail == request.auth.token.email
+          && (!('historicalAuthor' in request.resource.data) || request.resource.data.historicalAuthor == null)
+          && (!('authorUid' in request.resource.data) || request.resource.data.authorUid == null)
+          && (!('authorEmail' in request.resource.data) || request.resource.data.authorEmail == null)
+          && request.resource.data.historicalTimestampMs is int
+          && request.resource.data.historicalTimestampMs > 0
+          && request.resource.data.timestamp is timestamp
+          && request.resource.data.timestamp <= request.time
+        );
+
+        allow update: if false; // Immutable
+        allow delete: if false; // Immutable
+      }
+    }
+  }
+}

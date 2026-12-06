@@ -1,0 +1,14 @@
+# Dependencies & build output
+node_modules/
+dist/
+dist-ssr/
+
+# Local environment secrets (never commit .env or .env.local)
+.env
+.env.local
+.env.*.local
+
+# Editor & logs
+*.local
+*.log
+.DS_Store

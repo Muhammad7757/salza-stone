@@ -1,0 +1,10 @@
+{
+  "name": "salza-stone-erp",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "npm --prefix web install && npm --prefix web run build && mkdir -p ./public/assets && rm -f ./public/index.html ./public/assets/*.js ./public/assets/*.css && cp -r web/dist/* ./public/",
+    "start": "node server.js",
+    "dev": "node server.js"
+  }
+}
