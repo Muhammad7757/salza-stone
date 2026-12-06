@@ -440,6 +440,27 @@ export async function verifyRemoteDocWritten(
   return remoteVersion >= expectedMinVersion;
 }
 
+export function buildAccountCreatePayload(
+  account: ErpAccount,
+  includeServerTimestamp = true
+): Record<string, unknown> {
+  const version = Math.max(1, Math.floor(account.version || 1));
+  return {
+    id: account.id,
+    code: account.code,
+    name: account.name,
+    category: account.category,
+    subCategory: account.subCategory,
+    partyType: account.partyType ?? null,
+    isSystem: Boolean(account.isSystem),
+    isActive: account.isActive !== false,
+    openingBalance: Number.isFinite(account.openingBalance) ? account.openingBalance : 0,
+    version,
+    idempotencyKey: account.idempotencyKey || `web_acc_${account.id}_v${version}`,
+    ...(includeServerTimestamp ? { updatedAt: serverTimestamp() } : {}),
+  };
+}
+
 function buildJournalEntryPayload(je: ErpJournalEntry): Record<string, unknown> {
   return {
     id: je.id,
@@ -625,6 +646,7 @@ export async function syncTransactionBundleToFirestore(params: {
   readonly journalLines?: readonly ErpJournalLine[] | undefined;
   readonly rawBlock?: ErpRawBlock | null | undefined;
   readonly updatedSlab?: ErpFinishedSlab | null | undefined;
+  readonly createdAccounts?: readonly ErpAccount[] | undefined;
 }): Promise<WebSyncMutationResult> {
   const {
     firestore,
@@ -634,6 +656,7 @@ export async function syncTransactionBundleToFirestore(params: {
     journalLines = [],
     rawBlock,
     updatedSlab,
+    createdAccounts = [],
   } = params;
   if (!canExecuteFirestoreWrite(firestore, authorization, true)) {
     return {
@@ -651,6 +674,10 @@ export async function syncTransactionBundleToFirestore(params: {
   const lineRefs = journalLines.map((line) => ({
     line,
     ref: doc(firestore, "organizations", orgId, "journal_lines", line.id),
+  }));
+  const accountRefs = createdAccounts.map((acc) => ({
+    acc,
+    ref: doc(firestore, "organizations", orgId, "accounts", acc.id),
   }));
   const blkOpRef =
     rawBlock && txn.type === "PURCHASE"
@@ -674,7 +701,10 @@ export async function syncTransactionBundleToFirestore(params: {
       blkFinRef ? tx.get(blkFinRef) : Promise.resolve(null),
       slabRef ? tx.get(slabRef) : Promise.resolve(null),
     ]);
-    const lineSnaps = await Promise.all(lineRefs.map((entry) => tx.get(entry.ref)));
+    const [lineSnaps, accountSnaps] = await Promise.all([
+      Promise.all(lineRefs.map((entry) => tx.get(entry.ref))),
+      Promise.all(accountRefs.map((entry) => tx.get(entry.ref))),
+    ]);
 
     let outcome: WebSyncOutcome = "synced";
     let writtenTxnVersion = Math.max(1, Math.floor(txn.version || 1));
@@ -724,6 +754,13 @@ export async function syncTransactionBundleToFirestore(params: {
       const snap = lineSnaps[idx];
       if (snap && !snap.exists()) {
         tx.set(entry.ref, buildJournalLinePayload(entry.line));
+      }
+    });
+
+    accountRefs.forEach((entry, idx) => {
+      const snap = accountSnaps[idx];
+      if (snap && !snap.exists()) {
+        tx.set(entry.ref, buildAccountCreatePayload(entry.acc));
       }
     });
 
@@ -1035,6 +1072,7 @@ export async function syncRawBlockWeightFreightEditToFirestore(params: {
   readonly editJournalLines?: readonly ErpJournalLine[] | undefined;
   readonly updatedCuttingRecords?: readonly ErpCuttingRecord[] | undefined;
   readonly updatedSlabs?: readonly ErpFinishedSlab[] | undefined;
+  readonly createdAccounts?: readonly ErpAccount[] | undefined;
   readonly auditLog?: ErpAuditLog | null | undefined;
 }): Promise<WebSyncMutationResult> {
   const {
@@ -1047,6 +1085,7 @@ export async function syncRawBlockWeightFreightEditToFirestore(params: {
     editJournalLines = [],
     updatedCuttingRecords = [],
     updatedSlabs = [],
+    createdAccounts = [],
     auditLog,
   } = params;
   if (!canExecuteFirestoreWrite(firestore, authorization, true)) {
@@ -1073,6 +1112,10 @@ export async function syncRawBlockWeightFreightEditToFirestore(params: {
   const lineRefs = editJournalLines.map((line) => ({
     line,
     ref: doc(firestore, "organizations", orgId, "journal_lines", line.id),
+  }));
+  const accountRefs = createdAccounts.map((acc) => ({
+    acc,
+    ref: doc(firestore, "organizations", orgId, "accounts", acc.id),
   }));
   const crRefs = updatedCuttingRecords.map((cr) => ({
     cr,
@@ -1105,7 +1148,10 @@ export async function syncRawBlockWeightFreightEditToFirestore(params: {
       jeRef ? tx.get(jeRef) : Promise.resolve(null),
       auditRef ? tx.get(auditRef) : Promise.resolve(null),
     ]);
-    const lineSnaps = await Promise.all(lineRefs.map((e) => tx.get(e.ref)));
+    const [lineSnaps, accountSnaps] = await Promise.all([
+      Promise.all(lineRefs.map((e) => tx.get(e.ref))),
+      Promise.all(accountRefs.map((e) => tx.get(e.ref))),
+    ]);
     const crSnaps = await Promise.all(
       crRefs.map(async (e) => ({
         cr: e.cr,
@@ -1169,6 +1215,13 @@ export async function syncRawBlockWeightFreightEditToFirestore(params: {
       const snap = lineSnaps[idx];
       if (snap && !snap.exists()) {
         tx.set(entry.ref, buildJournalLinePayload(entry.line));
+      }
+    });
+
+    accountRefs.forEach((entry, idx) => {
+      const snap = accountSnaps[idx];
+      if (snap && !snap.exists()) {
+        tx.set(entry.ref, buildAccountCreatePayload(entry.acc));
       }
     });
 

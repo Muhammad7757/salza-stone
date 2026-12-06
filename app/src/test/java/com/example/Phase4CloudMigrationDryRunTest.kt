@@ -409,6 +409,6 @@ class Phase4CloudMigrationDryRunTest {
         )
         assertTrue("Simulation execution must succeed", simResult.success)
         assertEquals(0, simResult.liveWritesPerformed)
-        assertFalse("Live production writes must remain disabled", com.example.data.cloud.SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED)
+        assertTrue("Live two-way production sync is enabled on SalzaSyncWorker", com.example.data.cloud.SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED)
     }
 }

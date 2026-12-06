@@ -15,6 +15,7 @@ import {
   applyTransactionReversal,
 } from "../src/services/erpTransactionEngine.ts";
 import {
+  buildAccountCreatePayload,
   buildAuditLogPayload,
   buildFinishedSlabOperationalPayload,
   buildRawBlockOperationalPayload,
@@ -745,8 +746,8 @@ test("SALZA STONE ERP — Phase 3D-1 & Blocker Fixes: Two-Way Sync & Accounting 
       .reduce((s, jl) => s + (jl.debit - jl.credit), 0);
     assert.equal(expFreightNet, 6000);
 
-    // Production live sync flag must remain disabled
-    assert.equal(firebaseProjectMetadata.liveSyncEnabled, false);
+    // Production live sync flag must be enabled for two-way cloud synchronization
+    assert.equal(firebaseProjectMetadata.liveSyncEnabled, true);
   });
 
   await t.test("TEST 10: Immediate freight payment from selected Cash in Hand (Stone 100k + Freight 10k -> Payable 100k, Cash -10k, Landed 110k, Freight Payable 0)", () => {
@@ -1082,5 +1083,62 @@ test("SALZA STONE ERP — Phase 3D-1 & Blocker Fixes: Two-Way Sync & Accounting 
     assert.equal(finalResult.syncedCount, 4);
     assert.equal(finalResult.remainingPendingCount, 0);
     assert.equal(loadWebSyncQueue(orgId, uid, customStorage).length, 0);
+  });
+
+  await t.test("TEST 14: Newly created party accounts conform to accounts Firestore rules and are protected in sync queue merges", () => {
+    const afterCreditSale = applyTransactionMutation(baseSnapshot, {
+      type: "SALE",
+      partyName: "Karachi Marble Co",
+      description: "Credit slab sale to new customer",
+      amount: 125000,
+      paidAmount: 0,
+      paymentMethod: "Credit",
+    });
+    const createdAcc = afterCreditSale.accounts.find((a) => a.name.includes("Karachi Marble Co"));
+    assert.ok(createdAcc, "Credit sale for new customer must auto-create party account");
+
+    const payload = buildAccountCreatePayload(createdAcc, false);
+    for (const reqKey of ["id", "code", "name", "category", "subCategory", "isSystem", "isActive", "version", "idempotencyKey"]) {
+      assert.ok(Object.prototype.hasOwnProperty.call(payload, reqKey), `Missing required accounts field '${reqKey}'`);
+    }
+    assert.equal(payload.id, createdAcc.id);
+    assert.equal(payload.version >= 1, true);
+    assert.equal(typeof payload.idempotencyKey === "string" && payload.idempotencyKey.length > 0, true);
+
+    const store = new Map();
+    const customStorage = {
+      getItem: (k) => store.get(k) ?? null,
+      setItem: (k, v) => store.set(k, v),
+      removeItem: (k) => store.delete(k),
+    };
+    const txn = afterCreditSale.transactions[0];
+    enqueueWebMutation({
+      orgId: "salza_hq",
+      uid: "owner_1",
+      operationType: "TRANSACTION_CREATE",
+      targetCollection: "transactions",
+      targetEntityId: txn.id,
+      payload: {
+        kind: "TRANSACTION_CREATE",
+        txn,
+        journalEntry: afterCreditSale.journalEntries[0] ?? null,
+        journalLines: afterCreditSale.journalLines,
+        rawBlock: null,
+        updatedSlab: null,
+        createdAccounts: [createdAcc],
+      },
+      storage: customStorage,
+    });
+
+    const protectedSets = getWebQueueProtectedEntityIds("salza_hq", "owner_1", customStorage);
+    assert.equal(protectedSets.accounts.has(createdAcc.id), true);
+
+    const mergedAccounts = mergeRemoteCollectionPreservingLocal({
+      existing: afterCreditSale.accounts,
+      remote: baseSnapshot.accounts,
+      getId: (a) => a.id,
+      protectedIds: protectedSets.accounts,
+    });
+    assert.ok(mergedAccounts.some((a) => a.id === createdAcc.id), "Queued created account must not be dropped by older remote accounts snapshot");
   });
 });

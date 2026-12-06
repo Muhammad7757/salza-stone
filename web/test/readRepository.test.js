@@ -669,8 +669,8 @@ test("Phase 3C-6 Read-Only Firestore Integration & Security Suite", async (t) =>
     }
   });
 
-  await t.test("TEST 6: Static Guardrail Audit — Production writes disabled (liveSyncEnabled === false)", () => {
-    assert.equal(firebaseProjectMetadata.liveSyncEnabled, false, "liveSyncEnabled must remain false for production safety");
+  await t.test("TEST 6: Static Cloud Sync Audit — liveSyncEnabled === true on Spark Free named DB", () => {
+    assert.equal(firebaseProjectMetadata.liveSyncEnabled, true, "liveSyncEnabled must be true for two-way cloud sync");
     assert.equal(firebaseProjectMetadata.sparkPlanOnly, true, "Must remain on Spark Free plan");
     assert.equal(
       firebaseProjectMetadata.firestoreDatabaseId,
@@ -887,9 +887,9 @@ test("Phase 3C-8 Production Backup Parity, Accounting Fixes & STAFF Financial Is
     }
   });
 
-  await t.test("TEST 9: Exact failing collection path is surfaced on permission-denied & liveSync/emulator guards remain off", async () => {
+  await t.test("TEST 9: Exact failing collection path is surfaced on permission-denied & liveSync is active while emulator flag stays off", async () => {
     assert.equal(isEmulatorEnvironment(), false, "Emulator mode must be false unless VITE_USE_EMULATOR === 'true'");
-    assert.equal(firebaseProjectMetadata.liveSyncEnabled, false);
+    assert.equal(firebaseProjectMetadata.liveSyncEnabled, true);
 
     const reader = async (_orgId, col) => {
       if (col === "cutting_record_financials") {

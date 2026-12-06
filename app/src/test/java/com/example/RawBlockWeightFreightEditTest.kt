@@ -495,8 +495,8 @@ class RawBlockWeightFreightEditTest {
 
     @Test
     fun testSoldRawRejectionUiVisibilityAndLiveSyncFlagSafety() = runBlocking {
-        assertFalse(
-            "Production writes must remain disabled",
+        assertTrue(
+            "Live two-way production writes must be enabled",
             SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED
         )
 

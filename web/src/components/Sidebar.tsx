@@ -122,11 +122,11 @@ export function Sidebar({
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <span>Sync Mode</span>
-          <strong style={{ color: isEmulatorEnvironment() ? "var(--profit-green)" : "var(--amber-pending)" }}>
+          <strong style={{ color: isEmulatorEnvironment() || firebaseProjectMetadata.liveSyncEnabled ? "var(--profit-green)" : "var(--amber-pending)" }}>
             {isEmulatorEnvironment()
               ? "Emulator Live"
               : firebaseProjectMetadata.liveSyncEnabled
-                ? "Live"
+                ? "Live Cloud Sync"
                 : "Prod Guarded"}
           </strong>
         </div>

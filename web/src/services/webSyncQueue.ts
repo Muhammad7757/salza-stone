@@ -1,6 +1,7 @@
 import type { Firestore } from "firebase/firestore";
 import type {
   AuthenticatedIdentity,
+  ErpAccount,
   ErpAuditLog,
   ErpCuttingRecord,
   ErpFinishedSlab,
@@ -70,6 +71,7 @@ export type WebQueuedMutationPayload =
       readonly journalLines: readonly ErpJournalLine[];
       readonly rawBlock: ErpRawBlock | null;
       readonly updatedSlab: ErpFinishedSlab | null;
+      readonly createdAccounts?: readonly ErpAccount[] | undefined;
     }
   | {
       readonly kind: "TRANSACTION_UPDATE";
@@ -100,6 +102,7 @@ export type WebQueuedMutationPayload =
       readonly editJournalLines: readonly ErpJournalLine[];
       readonly updatedCuttingRecords: readonly ErpCuttingRecord[];
       readonly updatedSlabs: readonly ErpFinishedSlab[];
+      readonly createdAccounts?: readonly ErpAccount[] | undefined;
       readonly auditLog: ErpAuditLog | null;
     };
 
@@ -209,6 +212,7 @@ export function enqueueWebMutation(params: {
 }
 
 export interface WebProtectedEntitySets {
+  readonly accounts: ReadonlySet<string>;
   readonly transactions: ReadonlySet<string>;
   readonly rawBlocks: ReadonlySet<string>;
   readonly finishedSlabs: ReadonlySet<string>;
@@ -222,6 +226,7 @@ export function getWebQueueProtectedEntityIds(
   storage?: WebSyncStorageAdapter
 ): WebProtectedEntitySets {
   const queue = loadWebSyncQueue(orgId, uid, storage);
+  const accounts = new Set<string>();
   const transactions = new Set<string>();
   const rawBlocks = new Set<string>();
   const finishedSlabs = new Set<string>();
@@ -230,7 +235,9 @@ export function getWebQueueProtectedEntityIds(
 
   for (const item of queue) {
     allKeys.add(`${item.targetCollection}:${item.targetEntityId}`);
-    if (item.targetCollection === "transactions") {
+    if (item.targetCollection === "accounts") {
+      accounts.add(item.targetEntityId);
+    } else if (item.targetCollection === "transactions") {
       transactions.add(item.targetEntityId);
     } else if (item.targetCollection === "raw_blocks") {
       rawBlocks.add(item.targetEntityId);
@@ -246,6 +253,9 @@ export function getWebQueueProtectedEntityIds(
       if (parsed.kind === "TRANSACTION_CREATE") {
         if (parsed.rawBlock) rawBlocks.add(parsed.rawBlock.blockNumber);
         if (parsed.updatedSlab) finishedSlabs.add(parsed.updatedSlab.slabId);
+        if (parsed.createdAccounts) {
+          for (const acc of parsed.createdAccounts) accounts.add(acc.id);
+        }
       } else if (parsed.kind === "TRANSACTION_REVERSAL") {
         transactions.add(parsed.originalTxn.id);
         transactions.add(parsed.reversalTxn.id);
@@ -260,13 +270,16 @@ export function getWebQueueProtectedEntityIds(
         transactions.add(parsed.editTxn.id);
         for (const cr of parsed.updatedCuttingRecords) cuttingRecords.add(cr.id);
         for (const sl of parsed.updatedSlabs) finishedSlabs.add(sl.slabId);
+        if (parsed.createdAccounts) {
+          for (const acc of parsed.createdAccounts) accounts.add(acc.id);
+        }
       }
     } catch {
       // Primary key already protected
     }
   }
 
-  return { transactions, rawBlocks, finishedSlabs, cuttingRecords, allKeys };
+  return { accounts, transactions, rawBlocks, finishedSlabs, cuttingRecords, allKeys };
 }
 
 /**
@@ -350,6 +363,7 @@ export function createDefaultWebQueueRunner(params: {
           journalLines: payload.journalLines,
           rawBlock: payload.rawBlock,
           updatedSlab: payload.updatedSlab,
+          createdAccounts: payload.createdAccounts,
         });
       case "TRANSACTION_UPDATE":
         return updateTransactionInFirestore({
@@ -389,6 +403,7 @@ export function createDefaultWebQueueRunner(params: {
           editJournalLines: payload.editJournalLines,
           updatedCuttingRecords: payload.updatedCuttingRecords,
           updatedSlabs: payload.updatedSlabs,
+          createdAccounts: payload.createdAccounts,
           auditLog: payload.auditLog,
         });
     }

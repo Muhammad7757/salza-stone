@@ -855,8 +855,8 @@ class Phase3dTwoWaySyncAndMigrationTest {
         )
         assertNull(SalzaSyncWorker.resolveCollectionName("UNKNOWN_TABLE"))
 
-        // 2. LIVE_PRODUCTION_WRITES_ENABLED must remain false
-        assertFalse(SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED)
+        // 2. LIVE_PRODUCTION_WRITES_ENABLED must be true for live two-way Android <-> Cloud Firestore sync
+        assertTrue(SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED)
 
         // 3. Incomplete transaction payload (no Room entity & missing date/type/amount) must fail validation safely
         assertNull(SalzaSyncWorker.buildValidatedTransactionCreatePayload("TXN-BAD-1", null, "{}"))
@@ -952,17 +952,18 @@ class Phase3dTwoWaySyncAndMigrationTest {
         assertEquals(listOf(pendingId, failedId), retryable.map { it.id })
 
         val firestore = ensureTestFirebaseApp()
-        val adminAuth = buildAuthManager(uid = "owner_uid_001", email = "owner@salza.com", role = "ADMIN")
 
-        // When allowEmulatorWrite = false, LIVE_PRODUCTION_WRITES_ENABLED = false skips all writes
+        // When allowEmulatorWrite = false while unauthenticated -> blocked safely without touching queue
+        val unauthAdmin = buildAuthManager(uid = null, email = null, role = null)
         val blockedResult = SalzaSyncWorker.processPendingQueue(
             context = context,
             db = db,
-            authManager = adminAuth,
+            authManager = unauthAdmin,
             firestoreOverride = firestore,
             allowEmulatorWrite = false
         )
         assertEquals(0, blockedResult.attempted)
+        assertTrue(blockedResult.deferredByAuthOrGuard)
         assertEquals(2, syncDao.getRetryableItems(SalzaSyncWorker.MAX_RETRY_COUNT).size)
 
         // When STAFF tries to run outbound worker -> blocked before touching queue
@@ -989,6 +990,7 @@ class Phase3dTwoWaySyncAndMigrationTest {
         syncDao.deleteItem(failedId)
         syncDao.deleteItem(exhaustedId)
 
+        val adminAuth = buildAuthManager(uid = "uid_admin", email = "admin@salza.com", role = "ADMIN")
         val badResult = SalzaSyncWorker.processPendingQueue(
             context = context,
             db = db,

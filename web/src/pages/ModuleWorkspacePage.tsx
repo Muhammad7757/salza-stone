@@ -179,7 +179,9 @@ export function ModuleWorkspacePage({ route, onNavigate }: ModuleWorkspacePagePr
                 <span>
                   {isEmulatorEnvironment()
                     ? "Emulator mode detected: two-way writes & snapshot listeners active cleanly."
-                    : "Production write guard active: liveSyncEnabled remains false until cutover."}
+                    : firebaseProjectMetadata.liveSyncEnabled
+                      ? "Live two-way cloud sync active on named Cloud Firestore DB."
+                      : "Production write guard active: liveSyncEnabled remains false until cutover."}
                 </span>
               </li>
               <li>
@@ -205,7 +207,7 @@ export function ModuleWorkspacePage({ route, onNavigate }: ModuleWorkspacePagePr
                     ? "Live Sync Active"
                     : "Read-Only Snapshot"}
               </span>
-              <span className="status-pill amber">
+              <span className={`status-pill ${firebaseProjectMetadata.liveSyncEnabled ? "spark" : "amber"}`}>
                 <Lock size={14} />
                 Production Writes: {firebaseProjectMetadata.liveSyncEnabled ? "Enabled" : "Guarded"}
               </span>

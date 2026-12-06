@@ -21,7 +21,7 @@ import type { FirebaseProjectMetadata } from "../types/erp";
  *    ai-studio-android-salzasto-e3ac1931-709d-4d25-9d9c-4261ba312a17
  *    Never initialize or call default Firestore without this database ID.
  * 2. Spark (Free) plan only — no Cloud Functions, no paid App Check, no billing services.
- * 3. Phase 3C-2 foundation: Firestore reads/writes & live sync remain disabled.
+ * 3. Live two-way Cloud Firestore synchronization is enabled on the verified named database.
  * 4. Do not commit API secrets in source control; supply VITE_FIREBASE_API_KEY via .env.local.
  */
 
@@ -56,7 +56,7 @@ export const firebaseProjectMetadata: FirebaseProjectMetadata = {
     metaEnv["VITE_FIREBASE_STORAGE_BUCKET"]?.trim() ||
     `${FIREBASE_PROJECT_ID}.firebasestorage.app`,
   sparkPlanOnly: true,
-  liveSyncEnabled: false,
+  liveSyncEnabled: true,
 };
 
 export interface FirebaseRuntimeInstances {

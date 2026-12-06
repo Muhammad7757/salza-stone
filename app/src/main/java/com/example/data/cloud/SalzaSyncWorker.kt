@@ -47,7 +47,7 @@ class SalzaSyncWorker(
 
     companion object {
         private const val TAG = "SalzaSyncWorker"
-        const val LIVE_PRODUCTION_WRITES_ENABLED = false
+        const val LIVE_PRODUCTION_WRITES_ENABLED = true
         const val MAX_RETRY_COUNT = 5
         const val CONTROLLED_BATCH_SIZE = 20
         private const val MAX_RECHECK_PASSES = 5

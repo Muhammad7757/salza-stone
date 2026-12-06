@@ -4,8 +4,8 @@ import { firebaseProjectMetadata, NAMED_FIRESTORE_DATABASE_ID } from "../src/con
 import { applyTransactionMutation, applyTransactionReversal, applyCuttingRecordCompletion } from "../src/services/erpTransactionEngine.ts";
 
 test("SALZA STONE Web ERP — Phase 3C-13: Emulator & Production Safety Guardrails", async (t) => {
-  await t.test("TEST 1: liveSyncEnabled is strictly false across metadata and runtime", () => {
-    assert.equal(firebaseProjectMetadata.liveSyncEnabled, false, "liveSyncEnabled must be false to prevent production write drift");
+  await t.test("TEST 1: liveSyncEnabled is active across metadata and runtime for two-way cloud sync", () => {
+    assert.equal(firebaseProjectMetadata.liveSyncEnabled, true, "liveSyncEnabled must be true for live two-way cloud synchronization");
   });
 
   await t.test("TEST 2: Named Firestore database ID is correctly configured", () => {

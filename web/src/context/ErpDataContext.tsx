@@ -344,6 +344,13 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
       if (currentSnap && protectedSets && protectedSets.allKeys.size > 0) {
         setSnapshot({
           ...result,
+          accounts: mergeRemoteCollectionPreservingLocal({
+            existing: currentSnap.accounts,
+            remote: result.accounts,
+            getId: (a) => a.id,
+            protectedIds: protectedSets.accounts,
+            sortFn: (a, b) => a.code.localeCompare(b.code),
+          }),
           transactions: mergeRemoteCollectionPreservingLocal({
             existing: currentSnap.transactions,
             remote: result.transactions,
@@ -448,9 +455,23 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
           firestore: firebaseRuntime.firestore,
           authorization,
           callbacks: {
-            onAccounts: (accounts) => {
+            onAccounts: (remoteAccounts) => {
               if (cancelled) return;
-              setSnapshot((prev) => (prev ? { ...prev, accounts, loadedAt: Date.now() } : prev));
+              const protectedIds = getWebQueueProtectedEntityIds(
+                activeOrgId,
+                activeUid
+              ).accounts;
+              setSnapshot((prev) => {
+                if (!prev) return prev;
+                const accounts = mergeRemoteCollectionPreservingLocal({
+                  existing: prev.accounts,
+                  remote: remoteAccounts,
+                  getId: (a) => a.id,
+                  protectedIds,
+                  sortFn: (a, b) => a.code.localeCompare(b.code),
+                });
+                return { ...prev, accounts, loadedAt: Date.now() };
+              });
             },
             onTransactions: (remoteTxns) => {
               if (cancelled) return;
@@ -706,6 +727,9 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
           newTxn.type === "SALE" && newTxn.slabId
             ? updated.finishedSlabs.find((s) => s.slabId === newTxn.slabId) ?? null
             : null;
+        const createdAccounts = updated.accounts.filter(
+          (acc) => !prev.accounts.some((existingAcc) => existingAcc.id === acc.id)
+        );
 
         queueMutationAndAttemptFlush({
           operationType: "TRANSACTION_CREATE",
@@ -718,6 +742,7 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
             journalLines: newLines,
             rawBlock: newBlock,
             updatedSlab,
+            createdAccounts,
           },
         });
       }
@@ -873,6 +898,9 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
           const updatedSlabs = updated.finishedSlabs.filter(
             (sl) => sl.blockNumber.trim().toUpperCase() === normBlock
           );
+          const createdAccounts = updated.accounts.filter(
+            (acc) => !prev.accounts.some((existingAcc) => existingAcc.id === acc.id)
+          );
           const auditLog = updated.auditLogs[0] ?? null;
 
           queueMutationAndAttemptFlush({
@@ -887,6 +915,7 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
               editJournalLines: editLines,
               updatedCuttingRecords: updatedCutting,
               updatedSlabs,
+              createdAccounts,
               auditLog,
             },
           });
