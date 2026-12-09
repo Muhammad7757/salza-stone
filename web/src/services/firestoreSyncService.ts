@@ -646,6 +646,7 @@ export async function syncTransactionBundleToFirestore(params: {
   readonly journalLines?: readonly ErpJournalLine[] | undefined;
   readonly rawBlock?: ErpRawBlock | null | undefined;
   readonly updatedSlab?: ErpFinishedSlab | null | undefined;
+  readonly updatedSlabs?: readonly ErpFinishedSlab[] | undefined;
   readonly createdAccounts?: readonly ErpAccount[] | undefined;
 }): Promise<WebSyncMutationResult> {
   const {
@@ -656,6 +657,7 @@ export async function syncTransactionBundleToFirestore(params: {
     journalLines = [],
     rawBlock,
     updatedSlab,
+    updatedSlabs = [],
     createdAccounts = [],
   } = params;
   if (!canExecuteFirestoreWrite(firestore, authorization, true)) {
@@ -666,6 +668,9 @@ export async function syncTransactionBundleToFirestore(params: {
     };
   }
   const orgId = authorization.orgId!;
+
+  const targetSlabs: readonly ErpFinishedSlab[] =
+    updatedSlabs.length > 0 ? updatedSlabs : updatedSlab ? [updatedSlab] : [];
 
   const txnRef = doc(firestore, "organizations", orgId, "transactions", txn.id);
   const jeRef = journalEntry
@@ -679,31 +684,37 @@ export async function syncTransactionBundleToFirestore(params: {
     acc,
     ref: doc(firestore, "organizations", orgId, "accounts", acc.id),
   }));
+  const shouldSyncBlock =
+    Boolean(rawBlock) &&
+    (txn.type === "PURCHASE" || (txn.type === "SALE" && txn.saleCategory === "RAW_BLOCK_SALE"));
   const blkOpRef =
-    rawBlock && txn.type === "PURCHASE"
+    rawBlock && shouldSyncBlock
       ? doc(firestore, "organizations", orgId, "raw_blocks", rawBlock.blockNumber)
       : null;
   const blkFinRef =
-    rawBlock && txn.type === "PURCHASE"
+    rawBlock && shouldSyncBlock
       ? doc(firestore, "organizations", orgId, "raw_block_financials", rawBlock.blockNumber)
       : null;
-  const slabRef =
-    updatedSlab && txn.type === "SALE"
-      ? doc(firestore, "organizations", orgId, "finished_slabs", updatedSlab.slabId)
-      : null;
+  const slabRefs =
+    txn.type === "SALE" && txn.saleCategory !== "RAW_BLOCK_SALE"
+      ? targetSlabs.map((slab) => ({
+          slab,
+          ref: doc(firestore, "organizations", orgId, "finished_slabs", slab.slabId),
+        }))
+      : [];
 
   const txResult = await runTransaction(firestore, async (tx: Transaction) => {
     // Firestore requires all reads to precede all writes inside runTransaction
-    const [txnSnap, jeSnap, blkOpSnap, blkFinSnap, slabSnap] = await Promise.all([
+    const [txnSnap, jeSnap, blkOpSnap, blkFinSnap] = await Promise.all([
       tx.get(txnRef),
       jeRef ? tx.get(jeRef) : Promise.resolve(null),
       blkOpRef ? tx.get(blkOpRef) : Promise.resolve(null),
       blkFinRef ? tx.get(blkFinRef) : Promise.resolve(null),
-      slabRef ? tx.get(slabRef) : Promise.resolve(null),
     ]);
-    const [lineSnaps, accountSnaps] = await Promise.all([
+    const [lineSnaps, accountSnaps, slabSnaps] = await Promise.all([
       Promise.all(lineRefs.map((entry) => tx.get(entry.ref))),
       Promise.all(accountRefs.map((entry) => tx.get(entry.ref))),
+      Promise.all(slabRefs.map((entry) => tx.get(entry.ref))),
     ]);
 
     let outcome: WebSyncOutcome = "synced";
@@ -764,29 +775,99 @@ export async function syncTransactionBundleToFirestore(params: {
       }
     });
 
-    if (rawBlock && blkOpRef && blkOpSnap && !blkOpSnap.exists()) {
-      tx.set(blkOpRef, buildRawBlockOperationalPayload(rawBlock));
+    if (rawBlock && blkOpRef && blkOpSnap) {
+      if (txn.type === "PURCHASE") {
+        if (!blkOpSnap.exists()) {
+          tx.set(blkOpRef, buildRawBlockOperationalPayload(rawBlock));
+        } else {
+          const remoteBlk = blkOpSnap.data() as Record<string, unknown>;
+          const { version, idempotencyKey } = nextVersionAndKey(
+            remoteBlk["version"],
+            "web_blk_finrate",
+            rawBlock.blockNumber
+          );
+          tx.update(blkOpRef, {
+            weightTons: rawBlock.weightTons,
+            purchaseStatus: rawBlock.purchaseStatus,
+            version,
+            idempotencyKey,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else if (txn.type === "SALE" && txn.saleCategory === "RAW_BLOCK_SALE" && blkOpSnap.exists()) {
+        const remoteBlk = blkOpSnap.data() as Record<string, unknown>;
+        const { version, idempotencyKey } = nextVersionAndKey(
+          remoteBlk["version"],
+          "web_blk_sold",
+          rawBlock.blockNumber
+        );
+        tx.update(blkOpRef, {
+          cuttingStatus: "SOLD_RAW",
+          version,
+          idempotencyKey,
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
-    if (rawBlock && blkFinRef && blkFinSnap && !blkFinSnap.exists()) {
-      tx.set(blkFinRef, buildRawBlockFinancialPayload(rawBlock));
+    if (rawBlock && blkFinRef && blkFinSnap) {
+      if (txn.type === "PURCHASE") {
+        if (!blkFinSnap.exists()) {
+          tx.set(blkFinRef, buildRawBlockFinancialPayload(rawBlock));
+        } else {
+          const remoteBlkFin = blkFinSnap.data() as Record<string, unknown>;
+          const { version, idempotencyKey } = nextVersionAndKey(
+            remoteBlkFin["version"],
+            "web_blk_fin_rate",
+            rawBlock.blockNumber
+          );
+          tx.update(blkFinRef, {
+            supplierName: rawBlock.supplierName ?? "",
+            ratePerTon: rawBlock.ratePerTon ?? 0,
+            purchaseCost: rawBlock.purchaseCost ?? 0,
+            freightCost: rawBlock.freightCost ?? 0,
+            totalLandedCost: rawBlock.totalLandedCost ?? 0,
+            version,
+            idempotencyKey,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else if (txn.type === "SALE" && txn.saleCategory === "RAW_BLOCK_SALE" && blkFinSnap.exists()) {
+        const remoteBlkFin = blkFinSnap.data() as Record<string, unknown>;
+        const { version, idempotencyKey } = nextVersionAndKey(
+          remoteBlkFin["version"],
+          "web_blk_fin_sold",
+          rawBlock.blockNumber
+        );
+        tx.update(blkFinRef, {
+          saleAmount: rawBlock.saleAmount ?? txn.amount,
+          buyerName: rawBlock.buyerName ?? txn.partyName ?? "",
+          version,
+          idempotencyKey,
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
 
-    if (updatedSlab && slabRef && slabSnap && slabSnap.exists()) {
-      const remoteSlab = slabSnap.data() as Record<string, unknown>;
-      const { version, idempotencyKey } = nextVersionAndKey(
-        remoteSlab["version"],
-        "web_slab_sale",
-        updatedSlab.slabId
-      );
-      tx.update(slabRef, {
-        soldSqft: updatedSlab.soldSqft,
-        availableSqft: updatedSlab.availableSqft,
-        status: updatedSlab.status,
-        version,
-        idempotencyKey,
-        updatedAt: serverTimestamp(),
-      });
-    }
+    slabRefs.forEach((entry, idx) => {
+      const snap = slabSnaps[idx];
+      if (snap && snap.exists()) {
+        const remoteSlab = snap.data() as Record<string, unknown>;
+        const { version, idempotencyKey } = nextVersionAndKey(
+          remoteSlab["version"],
+          "web_slab_sale",
+          entry.slab.slabId
+        );
+        tx.update(entry.ref, {
+          soldSqft: entry.slab.soldSqft,
+          availableSqft: entry.slab.availableSqft,
+          quantityPieces: Math.max(0, Math.floor(entry.slab.quantityPieces)),
+          status: entry.slab.status,
+          version,
+          idempotencyKey,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
 
     return { outcome, version: writtenTxnVersion };
   });
@@ -817,6 +898,7 @@ export async function syncReversalToFirestore(params: {
   readonly reversalJournalLines?: readonly ErpJournalLine[] | undefined;
   readonly updatedRawBlock?: ErpRawBlock | null | undefined;
   readonly updatedSlab?: ErpFinishedSlab | null | undefined;
+  readonly updatedSlabs?: readonly ErpFinishedSlab[] | undefined;
 }): Promise<WebSyncMutationResult> {
   const {
     firestore,
@@ -827,6 +909,7 @@ export async function syncReversalToFirestore(params: {
     reversalJournalLines = [],
     updatedRawBlock,
     updatedSlab,
+    updatedSlabs = [],
   } = params;
   if (!canExecuteFirestoreWrite(firestore, authorization, true)) {
     return {
@@ -836,6 +919,8 @@ export async function syncReversalToFirestore(params: {
     };
   }
   const orgId = authorization.orgId!;
+  const targetSlabs: readonly ErpFinishedSlab[] =
+    updatedSlabs.length > 0 ? updatedSlabs : updatedSlab ? [updatedSlab] : [];
 
   const origRef = doc(firestore, "organizations", orgId, "transactions", originalTxn.id);
   const revRef = doc(firestore, "organizations", orgId, "transactions", reversalTxn.id);
@@ -849,19 +934,22 @@ export async function syncReversalToFirestore(params: {
   const blockRef = updatedRawBlock
     ? doc(firestore, "organizations", orgId, "raw_blocks", updatedRawBlock.blockNumber)
     : null;
-  const slabRef = updatedSlab
-    ? doc(firestore, "organizations", orgId, "finished_slabs", updatedSlab.slabId)
-    : null;
+  const slabRefs = targetSlabs.map((slab) => ({
+    slab,
+    ref: doc(firestore, "organizations", orgId, "finished_slabs", slab.slabId),
+  }));
 
   const txResult = await runTransaction(firestore, async (tx: Transaction) => {
-    const [origSnap, revSnap, revJeSnap, blockSnap, slabSnap] = await Promise.all([
+    const [origSnap, revSnap, revJeSnap, blockSnap] = await Promise.all([
       tx.get(origRef),
       tx.get(revRef),
       revJeRef ? tx.get(revJeRef) : Promise.resolve(null),
       blockRef ? tx.get(blockRef) : Promise.resolve(null),
-      slabRef ? tx.get(slabRef) : Promise.resolve(null),
     ]);
-    const revLineSnaps = await Promise.all(revLineRefs.map((entry) => tx.get(entry.ref)));
+    const [revLineSnaps, slabSnaps] = await Promise.all([
+      Promise.all(revLineRefs.map((entry) => tx.get(entry.ref))),
+      Promise.all(slabRefs.map((entry) => tx.get(entry.ref))),
+    ]);
 
     let revWrittenVersion = 1;
     let alreadyReversed = false;
@@ -904,15 +992,15 @@ export async function syncReversalToFirestore(params: {
 
     if (updatedRawBlock && blockRef && blockSnap && blockSnap.exists()) {
       const remoteBlock = blockSnap.data() as Record<string, unknown>;
-      if (remoteBlock["cuttingStatus"] !== "REVERSED") {
+      if (remoteBlock["cuttingStatus"] !== updatedRawBlock.cuttingStatus) {
         const { version, idempotencyKey } = nextVersionAndKey(
           remoteBlock["version"],
           "web_blk_rev",
           updatedRawBlock.blockNumber
         );
         tx.update(blockRef, {
-          cuttingStatus: "REVERSED",
-          purchaseStatus: "REVERSED",
+          cuttingStatus: updatedRawBlock.cuttingStatus,
+          purchaseStatus: updatedRawBlock.purchaseStatus,
           version,
           idempotencyKey,
           updatedAt: serverTimestamp(),
@@ -920,22 +1008,26 @@ export async function syncReversalToFirestore(params: {
       }
     }
 
-    if (updatedSlab && slabRef && slabSnap && slabSnap.exists()) {
-      const remoteSlab = slabSnap.data() as Record<string, unknown>;
-      const { version, idempotencyKey } = nextVersionAndKey(
-        remoteSlab["version"],
-        "web_slab_rev",
-        updatedSlab.slabId
-      );
-      tx.update(slabRef, {
-        soldSqft: updatedSlab.soldSqft,
-        availableSqft: updatedSlab.availableSqft,
-        status: updatedSlab.status,
-        version,
-        idempotencyKey,
-        updatedAt: serverTimestamp(),
-      });
-    }
+    slabRefs.forEach((entry, idx) => {
+      const snap = slabSnaps[idx];
+      if (snap && snap.exists()) {
+        const remoteSlab = snap.data() as Record<string, unknown>;
+        const { version, idempotencyKey } = nextVersionAndKey(
+          remoteSlab["version"],
+          "web_slab_rev",
+          entry.slab.slabId
+        );
+        tx.update(entry.ref, {
+          soldSqft: entry.slab.soldSqft,
+          availableSqft: entry.slab.availableSqft,
+          quantityPieces: Math.max(0, Math.floor(entry.slab.quantityPieces)),
+          status: entry.slab.status,
+          version,
+          idempotencyKey,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
 
     return {
       outcome: (alreadyReversed ? "skipped_duplicate" : "synced") as WebSyncOutcome,
@@ -1306,6 +1398,680 @@ export async function syncRawBlockWeightFreightEditToFirestore(params: {
     verifiedReadBack: blkVerified && txnVerified,
     version: txResult.version,
   };
+}
+
+function buildCuttingRecordCreatePayload(
+  record: ErpCuttingRecord,
+  includeFinancials: boolean
+): Record<string, unknown> {
+  return {
+    id: record.id,
+    recordId: record.id,
+    blockNumber: record.blockNumber,
+    cuttingDate: record.cuttingDate,
+    cuttingDateString: record.cuttingDateString,
+    cutterName: record.cutterName,
+    producedSqft: Math.max(0, record.producedSqft),
+    wasteTons: Math.max(0, record.wasteTons),
+    status: record.status,
+    notes: record.notes,
+    dispatchWeightTons: Math.max(0.01, record.dispatchWeightTons),
+    completionDateString: record.completionDateString ?? null,
+    wastageSqft: Math.max(0, record.wastageSqft),
+    cutterCharges: includeFinancials ? Math.max(0, record.cutterCharges ?? 0) : 0,
+    cuttingRatePerTon: includeFinancials ? Math.max(0, record.cuttingRatePerTon ?? 0) : 0,
+    bladeCharges: includeFinancials ? Math.max(0, record.bladeCharges ?? 0) : 0,
+    laborCharges: includeFinancials ? Math.max(0, record.laborCharges ?? 0) : 0,
+    loadingUnloadingCharges: includeFinancials
+      ? Math.max(0, record.loadingUnloadingCharges ?? 0)
+      : 0,
+    transportCharges: includeFinancials ? Math.max(0, record.transportCharges ?? 0) : 0,
+    totalCuttingCost: includeFinancials ? Math.max(0, record.totalCuttingCost ?? 0) : 0,
+    paidAmount: includeFinancials ? Math.max(0, record.paidAmount ?? 0) : 0,
+    version: 1,
+    idempotencyKey: `web_cut_create_${record.id}_v1`,
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function buildCuttingRecordFinancialCreatePayload(record: ErpCuttingRecord): Record<string, unknown> {
+  return {
+    id: record.id,
+    recordId: record.id,
+    blockNumber: record.blockNumber,
+    cutterCharges: Math.max(0, record.cutterCharges ?? 0),
+    cuttingRatePerTon: Math.max(0, record.cuttingRatePerTon ?? 0),
+    bladeCharges: Math.max(0, record.bladeCharges ?? 0),
+    laborCharges: Math.max(0, record.laborCharges ?? 0),
+    loadingUnloadingCharges: Math.max(0, record.loadingUnloadingCharges ?? 0),
+    transportCharges: Math.max(0, record.transportCharges ?? 0),
+    totalCuttingCost: Math.max(0, record.totalCuttingCost ?? 0),
+    paidAmount: Math.max(0, record.paidAmount ?? 0),
+    version: 1,
+    idempotencyKey: `web_cut_fin_create_${record.id}_v1`,
+    updatedAt: serverTimestamp(),
+  };
+}
+
+export async function syncDispatchCuttingToFirestore(params: {
+  readonly firestore: Firestore | null;
+  readonly authorization: OrganizationAuthorization;
+  readonly identity?: AuthenticatedIdentity | null | undefined;
+  readonly cuttingRecord: ErpCuttingRecord;
+  readonly updatedRawBlock: ErpRawBlock;
+  readonly txn: ErpTransaction;
+  readonly journalEntry: ErpJournalEntry | null;
+  readonly journalLines: readonly ErpJournalLine[];
+  readonly createdAccounts?: readonly ErpAccount[] | undefined;
+  readonly auditLog?: ErpAuditLog | null | undefined;
+}): Promise<WebSyncMutationResult> {
+  const {
+    firestore,
+    authorization,
+    identity,
+    cuttingRecord,
+    updatedRawBlock,
+    txn,
+    journalEntry,
+    journalLines = [],
+    createdAccounts = [],
+    auditLog,
+  } = params;
+  if (!canExecuteFirestoreWrite(firestore, authorization, true)) {
+    return {
+      outcome: "guarded",
+      verifiedReadBack: false,
+      reason: "Production write guard active (liveSyncEnabled=false).",
+    };
+  }
+  const orgId = authorization.orgId!;
+
+  const recRef = doc(firestore, "organizations", orgId, "cutting_records", cuttingRecord.id);
+  const recFinRef = doc(
+    firestore,
+    "organizations",
+    orgId,
+    "cutting_record_financials",
+    cuttingRecord.id
+  );
+  const blkRef = doc(firestore, "organizations", orgId, "raw_blocks", updatedRawBlock.blockNumber);
+  const blkFinRef = doc(
+    firestore,
+    "organizations",
+    orgId,
+    "raw_block_financials",
+    updatedRawBlock.blockNumber
+  );
+  const txnRef = doc(firestore, "organizations", orgId, "transactions", txn.id);
+  const jeRef =
+    journalEntry && journalLines.length > 0
+      ? doc(firestore, "organizations", orgId, "journal_entries", journalEntry.id)
+      : null;
+  const lineRefs = journalLines.map((line) => ({
+    line,
+    ref: doc(firestore, "organizations", orgId, "journal_lines", line.id),
+  }));
+  const accountRefs = createdAccounts.map((acc) => ({
+    acc,
+    ref: doc(firestore, "organizations", orgId, "accounts", acc.id),
+  }));
+  const canWriteAuditLog = Boolean(auditLog && identity?.uid?.trim() && identity.email?.trim());
+  const auditRef =
+    canWriteAuditLog && auditLog
+      ? doc(firestore, "organizations", orgId, "audit_logs", auditLog.id)
+      : null;
+
+  const txResult = await runTransaction(firestore, async (tx: Transaction) => {
+    const [recSnap, recFinSnap, blkSnap, blkFinSnap, txnSnap, jeSnap, auditSnap] = await Promise.all([
+      tx.get(recRef),
+      tx.get(recFinRef),
+      tx.get(blkRef),
+      tx.get(blkFinRef),
+      tx.get(txnRef),
+      jeRef ? tx.get(jeRef) : Promise.resolve(null),
+      auditRef ? tx.get(auditRef) : Promise.resolve(null),
+    ]);
+    const [lineSnaps, accountSnaps] = await Promise.all([
+      Promise.all(lineRefs.map((e) => tx.get(e.ref))),
+      Promise.all(accountRefs.map((e) => tx.get(e.ref))),
+    ]);
+
+    if (!recSnap.exists()) {
+      tx.set(recRef, buildCuttingRecordCreatePayload(cuttingRecord, true));
+    }
+    if (!recFinSnap.exists()) {
+      tx.set(recFinRef, buildCuttingRecordFinancialCreatePayload(cuttingRecord));
+    }
+    if (blkSnap.exists()) {
+      const remoteBlk = blkSnap.data() as Record<string, unknown>;
+      const { version, idempotencyKey } = nextVersionAndKey(
+        remoteBlk["version"],
+        "web_blk_disp",
+        updatedRawBlock.blockNumber
+      );
+      tx.update(blkRef, {
+        cuttingStatus: updatedRawBlock.cuttingStatus,
+        cuttingCompany: updatedRawBlock.cuttingCompany ?? cuttingRecord.cutterName,
+        version,
+        idempotencyKey,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (blkFinSnap.exists()) {
+      const remoteBlkFin = blkFinSnap.data() as Record<string, unknown>;
+      const { version, idempotencyKey } = nextVersionAndKey(
+        remoteBlkFin["version"],
+        "web_blk_fin_disp",
+        updatedRawBlock.blockNumber
+      );
+      tx.update(blkFinRef, {
+        cuttingCost: updatedRawBlock.cuttingCost ?? 0,
+        additionalCuttingCharges: updatedRawBlock.additionalCuttingCharges ?? 0,
+        version,
+        idempotencyKey,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (!txnSnap.exists()) {
+      tx.set(txnRef, buildTransactionCreatePayload(txn));
+    }
+    if (jeRef && journalEntry && jeSnap && !jeSnap.exists()) {
+      tx.set(jeRef, buildJournalEntryPayload(journalEntry));
+    }
+    lineRefs.forEach((entry, idx) => {
+      const snap = lineSnaps[idx];
+      if (snap && !snap.exists()) {
+        tx.set(entry.ref, buildJournalLinePayload(entry.line));
+      }
+    });
+    accountRefs.forEach((entry, idx) => {
+      const snap = accountSnaps[idx];
+      if (snap && !snap.exists()) {
+        tx.set(entry.ref, buildAccountCreatePayload(entry.acc));
+      }
+    });
+    if (canWriteAuditLog && auditLog && auditRef && auditSnap && !auditSnap.exists()) {
+      tx.set(
+        auditRef,
+        buildAuditLogPayload({
+          auditLog,
+          authorUid: identity!.uid,
+          authorEmail: identity!.email!,
+          role: authorization.role,
+          includeServerTimestamp: true,
+        })
+      );
+    }
+
+    return { outcome: "synced" as WebSyncOutcome, version: 1 };
+  });
+
+  const verifiedReadBack = await verifyRemoteDocWritten(recRef, txResult.version);
+  return {
+    outcome: txResult.outcome,
+    verifiedReadBack,
+    version: txResult.version,
+  };
+}
+
+export async function syncMultiCuttingCompletionToFirestore(params: {
+  readonly firestore: Firestore | null;
+  readonly authorization: OrganizationAuthorization;
+  readonly identity?: AuthenticatedIdentity | null | undefined;
+  readonly updatedRecord: ErpCuttingRecord;
+  readonly isNewRecord?: boolean | undefined;
+  readonly updatedRawBlock: ErpRawBlock;
+  readonly createdSlabs: readonly ErpFinishedSlab[];
+  readonly updatedExistingSlabs?: readonly ErpFinishedSlab[] | undefined;
+  readonly journalEntry?: ErpJournalEntry | null | undefined;
+  readonly journalLines?: readonly ErpJournalLine[] | undefined;
+  readonly auditLog?: ErpAuditLog | null | undefined;
+}): Promise<WebSyncMutationResult> {
+  const {
+    firestore,
+    authorization,
+    identity,
+    updatedRecord,
+    updatedRawBlock,
+    createdSlabs,
+    updatedExistingSlabs = [],
+    journalEntry,
+    journalLines = [],
+    auditLog,
+  } = params;
+  if (!canExecuteFirestoreWrite(firestore, authorization, false)) {
+    return {
+      outcome: "guarded",
+      verifiedReadBack: false,
+      reason: "Production write guard active (liveSyncEnabled=false).",
+    };
+  }
+  const orgId = authorization.orgId!;
+  const includeFinancials = canViewFinancialData(authorization.role);
+
+  const recRef = doc(firestore, "organizations", orgId, "cutting_records", updatedRecord.id);
+  const recFinRef = includeFinancials
+    ? doc(firestore, "organizations", orgId, "cutting_record_financials", updatedRecord.id)
+    : null;
+  const blkRef = doc(firestore, "organizations", orgId, "raw_blocks", updatedRawBlock.blockNumber);
+  const blkFinRef = includeFinancials
+    ? doc(firestore, "organizations", orgId, "raw_block_financials", updatedRawBlock.blockNumber)
+    : null;
+
+  const createdSlabRefs = createdSlabs.map((slab) => ({
+    slab,
+    opRef: doc(firestore, "organizations", orgId, "finished_slabs", slab.slabId),
+    finRef: includeFinancials
+      ? doc(firestore, "organizations", orgId, "finished_slab_financials", slab.slabId)
+      : null,
+  }));
+  const existingSlabFinRefs = includeFinancials
+    ? updatedExistingSlabs.map((slab) => ({
+        slab,
+        ref: doc(firestore, "organizations", orgId, "finished_slab_financials", slab.slabId),
+      }))
+    : [];
+
+  const jeRef =
+    includeFinancials && journalEntry && journalLines.length > 0
+      ? doc(firestore, "organizations", orgId, "journal_entries", journalEntry.id)
+      : null;
+  const lineRefs = includeFinancials
+    ? journalLines.map((line) => ({
+        line,
+        ref: doc(firestore, "organizations", orgId, "journal_lines", line.id),
+      }))
+    : [];
+  const canWriteAuditLog = Boolean(auditLog && identity?.uid?.trim() && identity.email?.trim());
+  const auditRef =
+    canWriteAuditLog && auditLog
+      ? doc(firestore, "organizations", orgId, "audit_logs", auditLog.id)
+      : null;
+
+  const txResult = await runTransaction(firestore, async (tx: Transaction) => {
+    const [recSnap, recFinSnap, blkSnap, blkFinSnap, jeSnap, auditSnap] = await Promise.all([
+      tx.get(recRef),
+      recFinRef ? tx.get(recFinRef) : Promise.resolve(null),
+      tx.get(blkRef),
+      blkFinRef ? tx.get(blkFinRef) : Promise.resolve(null),
+      jeRef ? tx.get(jeRef) : Promise.resolve(null),
+      auditRef ? tx.get(auditRef) : Promise.resolve(null),
+    ]);
+    const [createdSlabSnaps, existingSlabFinSnaps, lineSnaps] = await Promise.all([
+      Promise.all(
+        createdSlabRefs.map(async (entry) => ({
+          ...entry,
+          opSnap: await tx.get(entry.opRef),
+          finSnap: entry.finRef ? await tx.get(entry.finRef) : null,
+        }))
+      ),
+      Promise.all(existingSlabFinRefs.map((entry) => tx.get(entry.ref))),
+      Promise.all(lineRefs.map((entry) => tx.get(entry.ref))),
+    ]);
+
+    let recVersion = 1;
+    if (!recSnap.exists()) {
+      tx.set(recRef, buildCuttingRecordCreatePayload(updatedRecord, includeFinancials));
+    } else {
+      const recRemote = recSnap.data() as Record<string, unknown>;
+      const remoteVersion = typeof recRemote["version"] === "number" ? recRemote["version"] : 1;
+      const recPayload = buildCuttingRecordUpdatePayload({
+        record: updatedRecord,
+        role: authorization.role,
+        remoteVersion,
+      });
+      tx.update(recRef, recPayload);
+      recVersion = Number(recPayload["version"] ?? remoteVersion + 1);
+    }
+
+    if (recFinRef && recFinSnap) {
+      if (!recFinSnap.exists()) {
+        tx.set(recFinRef, buildCuttingRecordFinancialCreatePayload(updatedRecord));
+      } else {
+        const finRemote = recFinSnap.data() as Record<string, unknown>;
+        const finVersion = typeof finRemote["version"] === "number" ? finRemote["version"] : 1;
+        tx.update(
+          recFinRef,
+          buildCuttingRecordFinancialUpdatePayload({
+            record: updatedRecord,
+            remoteVersion: finVersion,
+          })
+        );
+      }
+    }
+
+    if (blkSnap.exists()) {
+      const blkRemote = blkSnap.data() as Record<string, unknown>;
+      const { version, idempotencyKey } = nextVersionAndKey(
+        blkRemote["version"],
+        "web_blk_multi",
+        updatedRawBlock.blockNumber
+      );
+      tx.update(blkRef, {
+        cuttingStatus: updatedRawBlock.cuttingStatus,
+        producedSqft: updatedRawBlock.producedSqft,
+        version,
+        idempotencyKey,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (blkFinRef && blkFinSnap && blkFinSnap.exists()) {
+      const blkFinRemote = blkFinSnap.data() as Record<string, unknown>;
+      const { version, idempotencyKey } = nextVersionAndKey(
+        blkFinRemote["version"],
+        "web_blk_fin_multi",
+        updatedRawBlock.blockNumber
+      );
+      tx.update(blkFinRef, {
+        totalProductionCost: updatedRawBlock.totalProductionCost ?? 0,
+        costPerSqft: updatedRawBlock.costPerSqft ?? 0,
+        version,
+        idempotencyKey,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    for (const item of createdSlabSnaps) {
+      if (!item.opSnap.exists()) {
+        tx.set(item.opRef, buildFinishedSlabOperationalPayload(item.slab));
+      }
+      if (item.finRef && item.finSnap && !item.finSnap.exists()) {
+        tx.set(item.finRef, buildFinishedSlabFinancialPayload(item.slab));
+      }
+    }
+
+    existingSlabFinRefs.forEach((entry, idx) => {
+      const snap = existingSlabFinSnaps[idx];
+      if (snap && snap.exists()) {
+        const remoteSlabFin = snap.data() as Record<string, unknown>;
+        const { version, idempotencyKey } = nextVersionAndKey(
+          remoteSlabFin["version"],
+          "web_slab_rebal",
+          entry.slab.slabId
+        );
+        tx.update(entry.ref, {
+          costPerSqft: entry.slab.costPerSqft ?? 0,
+          totalValuation: entry.slab.totalValuation ?? 0,
+          version,
+          idempotencyKey,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+
+    if (jeRef && journalEntry && jeSnap && !jeSnap.exists()) {
+      tx.set(jeRef, buildJournalEntryPayload(journalEntry));
+    }
+    lineRefs.forEach((entry, idx) => {
+      const snap = lineSnaps[idx];
+      if (snap && !snap.exists()) {
+        tx.set(entry.ref, buildJournalLinePayload(entry.line));
+      }
+    });
+
+    if (canWriteAuditLog && auditLog && auditRef && auditSnap && !auditSnap.exists()) {
+      tx.set(
+        auditRef,
+        buildAuditLogPayload({
+          auditLog,
+          authorUid: identity!.uid,
+          authorEmail: identity!.email!,
+          role: authorization.role,
+          includeServerTimestamp: true,
+        })
+      );
+    }
+
+    return { outcome: "synced" as WebSyncOutcome, version: recVersion };
+  });
+
+  const verifiedReadBack = await verifyRemoteDocWritten(recRef, txResult.version);
+  return {
+    outcome: txResult.outcome,
+    verifiedReadBack,
+    version: txResult.version,
+  };
+}
+
+export async function syncSlabAdjustmentToFirestore(params: {
+  readonly firestore: Firestore | null;
+  readonly authorization: OrganizationAuthorization;
+  readonly identity?: AuthenticatedIdentity | null | undefined;
+  readonly updatedSlab: ErpFinishedSlab;
+  readonly txn: ErpTransaction | null;
+  readonly journalEntry: ErpJournalEntry | null;
+  readonly journalLines: readonly ErpJournalLine[];
+  readonly createdAccounts?: readonly ErpAccount[] | undefined;
+  readonly auditLog?: ErpAuditLog | null | undefined;
+}): Promise<WebSyncMutationResult> {
+  const {
+    firestore,
+    authorization,
+    identity,
+    updatedSlab,
+    txn,
+    journalEntry,
+    journalLines = [],
+    createdAccounts = [],
+    auditLog,
+  } = params;
+  const includeFinancials = canViewFinancialData(authorization.role);
+  if (!canExecuteFirestoreWrite(firestore, authorization, false)) {
+    return {
+      outcome: "guarded",
+      verifiedReadBack: false,
+      reason: "Production write guard active (liveSyncEnabled=false).",
+    };
+  }
+  const orgId = authorization.orgId!;
+
+  const slabRef = doc(firestore, "organizations", orgId, "finished_slabs", updatedSlab.slabId);
+  const slabFinRef = includeFinancials
+    ? doc(firestore, "organizations", orgId, "finished_slab_financials", updatedSlab.slabId)
+    : null;
+  const txnRef =
+    includeFinancials && txn ? doc(firestore, "organizations", orgId, "transactions", txn.id) : null;
+  const jeRef =
+    includeFinancials && journalEntry
+      ? doc(firestore, "organizations", orgId, "journal_entries", journalEntry.id)
+      : null;
+  const lineRefs = includeFinancials
+    ? journalLines.map((line) => ({
+        line,
+        ref: doc(firestore, "organizations", orgId, "journal_lines", line.id),
+      }))
+    : [];
+  const accountRefs = includeFinancials
+    ? createdAccounts.map((acc) => ({
+        acc,
+        ref: doc(firestore, "organizations", orgId, "accounts", acc.id),
+      }))
+    : [];
+  const canWriteAuditLog = Boolean(auditLog && identity?.uid?.trim() && identity.email?.trim());
+  const auditRef =
+    canWriteAuditLog && auditLog
+      ? doc(firestore, "organizations", orgId, "audit_logs", auditLog.id)
+      : null;
+
+  const txResult = await runTransaction(firestore, async (tx: Transaction) => {
+    const [slabSnap, slabFinSnap, txnSnap, jeSnap, auditSnap] = await Promise.all([
+      tx.get(slabRef),
+      slabFinRef ? tx.get(slabFinRef) : Promise.resolve(null),
+      txnRef ? tx.get(txnRef) : Promise.resolve(null),
+      jeRef ? tx.get(jeRef) : Promise.resolve(null),
+      auditRef ? tx.get(auditRef) : Promise.resolve(null),
+    ]);
+    const [lineSnaps, accountSnaps] = await Promise.all([
+      Promise.all(lineRefs.map((e) => tx.get(e.ref))),
+      Promise.all(accountRefs.map((e) => tx.get(e.ref))),
+    ]);
+
+    let slabVersion = 1;
+    if (slabSnap.exists()) {
+      const remoteSlab = slabSnap.data() as Record<string, unknown>;
+      const remoteTotal = typeof remoteSlab["totalSqft"] === "number" ? remoteSlab["totalSqft"] : updatedSlab.totalSqft;
+      const { version, idempotencyKey } = nextVersionAndKey(
+        remoteSlab["version"],
+        "web_slab_adj",
+        updatedSlab.slabId
+      );
+      const fitsRuleEquation =
+        Math.abs(updatedSlab.availableSqft + updatedSlab.soldSqft - remoteTotal) <= 0.01;
+      const updatePayload: Record<string, unknown> = {
+        quantityPieces: Math.max(0, Math.floor(updatedSlab.quantityPieces)),
+        notes: updatedSlab.notes,
+        version,
+        idempotencyKey,
+        updatedAt: serverTimestamp(),
+      };
+      if (fitsRuleEquation && includeFinancials) {
+        updatePayload["availableSqft"] = updatedSlab.availableSqft;
+        updatePayload["soldSqft"] = updatedSlab.soldSqft;
+        updatePayload["status"] = updatedSlab.status;
+      }
+      tx.update(slabRef, updatePayload);
+      slabVersion = version;
+    }
+
+    if (slabFinRef && slabFinSnap && slabFinSnap.exists()) {
+      const remoteFin = slabFinSnap.data() as Record<string, unknown>;
+      const { version, idempotencyKey } = nextVersionAndKey(
+        remoteFin["version"],
+        "web_slab_fin_adj",
+        updatedSlab.slabId
+      );
+      tx.update(slabFinRef, {
+        totalValuation: updatedSlab.totalValuation ?? 0,
+        version,
+        idempotencyKey,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (txnRef && txn && txnSnap && !txnSnap.exists()) {
+      tx.set(txnRef, buildTransactionCreatePayload(txn));
+    }
+    if (jeRef && journalEntry && jeSnap && !jeSnap.exists()) {
+      tx.set(jeRef, buildJournalEntryPayload(journalEntry));
+    }
+    lineRefs.forEach((entry, idx) => {
+      const snap = lineSnaps[idx];
+      if (snap && !snap.exists()) {
+        tx.set(entry.ref, buildJournalLinePayload(entry.line));
+      }
+    });
+    accountRefs.forEach((entry, idx) => {
+      const snap = accountSnaps[idx];
+      if (snap && !snap.exists()) {
+        tx.set(entry.ref, buildAccountCreatePayload(entry.acc));
+      }
+    });
+    if (canWriteAuditLog && auditLog && auditRef && auditSnap && !auditSnap.exists()) {
+      tx.set(
+        auditRef,
+        buildAuditLogPayload({
+          auditLog,
+          authorUid: identity!.uid,
+          authorEmail: identity!.email!,
+          role: authorization.role,
+          includeServerTimestamp: true,
+        })
+      );
+    }
+
+    return { outcome: "synced" as WebSyncOutcome, version: slabVersion };
+  });
+
+  const verifiedReadBack = await verifyRemoteDocWritten(slabRef, txResult.version);
+  return {
+    outcome: txResult.outcome,
+    verifiedReadBack,
+    version: txResult.version,
+  };
+}
+
+export async function syncStoneColorToFirestore(params: {
+  readonly firestore: Firestore | null;
+  readonly authorization: OrganizationAuthorization;
+  readonly stoneColor: ErpStoneColor;
+}): Promise<WebSyncMutationResult> {
+  const { firestore, authorization, stoneColor } = params;
+  if (!canExecuteFirestoreWrite(firestore, authorization, true)) {
+    return {
+      outcome: "guarded",
+      verifiedReadBack: false,
+      reason: "Production write guard active (liveSyncEnabled=false).",
+    };
+  }
+  const orgId = authorization.orgId!;
+  const ref = doc(firestore, "organizations", orgId, "stone_colors", stoneColor.id);
+  const txResult = await runTransaction(firestore, async (tx: Transaction) => {
+    const snap = await tx.get(ref);
+    const remoteVersion = snap.exists()
+      ? (typeof snap.data()["version"] === "number" ? (snap.data()["version"] as number) : 1)
+      : 0;
+    const version = snap.exists() ? Math.max(1, Math.floor(remoteVersion)) + 1 : 1;
+    const payload = {
+      id: stoneColor.id,
+      name: stoneColor.name,
+      description: stoneColor.description,
+      isActive: stoneColor.isActive,
+      hexCode: stoneColor.hexCode,
+      version,
+      idempotencyKey: `web_color_${stoneColor.id}_v${version}_${Date.now()}`,
+      updatedAt: serverTimestamp(),
+    };
+    if (snap.exists()) {
+      tx.update(ref, payload);
+    } else {
+      tx.set(ref, payload);
+    }
+    return { outcome: "synced" as WebSyncOutcome, version };
+  });
+  const verifiedReadBack = await verifyRemoteDocWritten(ref, txResult.version);
+  return { outcome: txResult.outcome, verifiedReadBack, version: txResult.version };
+}
+
+export async function syncSlabWidthToFirestore(params: {
+  readonly firestore: Firestore | null;
+  readonly authorization: OrganizationAuthorization;
+  readonly slabWidth: ErpSlabWidth;
+}): Promise<WebSyncMutationResult> {
+  const { firestore, authorization, slabWidth } = params;
+  if (!canExecuteFirestoreWrite(firestore, authorization, true)) {
+    return {
+      outcome: "guarded",
+      verifiedReadBack: false,
+      reason: "Production write guard active (liveSyncEnabled=false).",
+    };
+  }
+  const orgId = authorization.orgId!;
+  const ref = doc(firestore, "organizations", orgId, "slab_widths", slabWidth.id);
+  const txResult = await runTransaction(firestore, async (tx: Transaction) => {
+    const snap = await tx.get(ref);
+    const remoteVersion = snap.exists()
+      ? (typeof snap.data()["version"] === "number" ? (snap.data()["version"] as number) : 1)
+      : 0;
+    const version = snap.exists() ? Math.max(1, Math.floor(remoteVersion)) + 1 : 1;
+    const payload = {
+      id: slabWidth.id,
+      widthInches: slabWidth.widthInches,
+      isCustom: slabWidth.isCustom,
+      isActive: slabWidth.isActive,
+      version,
+      idempotencyKey: `web_width_${slabWidth.id}_v${version}_${Date.now()}`,
+      updatedAt: serverTimestamp(),
+    };
+    if (snap.exists()) {
+      tx.update(ref, payload);
+    } else {
+      tx.set(ref, payload);
+    }
+    return { outcome: "synced" as WebSyncOutcome, version };
+  });
+  const verifiedReadBack = await verifyRemoteDocWritten(ref, txResult.version);
+  return { outcome: txResult.outcome, verifiedReadBack, version: txResult.version };
 }
 
 function toEpochMs(value: unknown, fallback: number): number {

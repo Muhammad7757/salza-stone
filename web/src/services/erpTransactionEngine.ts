@@ -8,6 +8,7 @@ import type {
   ErpRawBlock,
   ErpReadSnapshot,
   ErpTransaction,
+  SlabSaleAllocationInput,
 } from "../types/erp";
 
 /**
@@ -33,6 +34,7 @@ export interface TransactionInput {
   readonly stoneColor?: string | null;
   readonly blockNumber?: string | null;
   readonly slabId?: string | null;
+  readonly slabAllocations?: readonly SlabSaleAllocationInput[] | undefined;
   readonly vehicleNumber?: string | null;
   readonly weightTons?: number | null;
   readonly ratePerTon?: number | null;
@@ -52,6 +54,42 @@ export interface TransactionFieldUpdate {
   readonly notes?: string | null;
 }
 
+function normalizeVoucherType(rawType: string, saleCategory?: string | null): {
+  type: string;
+  saleCategory: string | null;
+} {
+  const upper = rawType.trim().toUpperCase();
+  if (upper === "RAW_BLOCK_SALE") {
+    return { type: "SALE", saleCategory: "RAW_BLOCK_SALE" };
+  }
+  if (upper === "SALE") {
+    return { type: "SALE", saleCategory: saleCategory ?? "SLAB_SALE" };
+  }
+  return { type: upper, saleCategory: saleCategory ?? null };
+}
+
+function encodeSlabAllocTag(allocs: readonly SlabSaleAllocationInput[]): string {
+  if (allocs.length === 0) return "";
+  const joined = allocs
+    .map((a) => `${a.slabId}:${Number(a.sqft).toFixed(4)}`)
+    .join(",");
+  return `[SLAB_ALLOC:${joined}]`;
+}
+
+function decodeSlabAllocTag(notes: string | null | undefined): SlabSaleAllocationInput[] {
+  if (!notes) return [];
+  const match = /\[SLAB_ALLOC:([^\]]+)\]/.exec(notes);
+  if (!match || !match[1]) return [];
+  return match[1]
+    .split(",")
+    .map((part) => {
+      const [id, sqftStr] = part.split(":");
+      const sqft = Number(sqftStr);
+      return id && Number.isFinite(sqft) && sqft > 0 ? { slabId: id.trim(), sqft } : null;
+    })
+    .filter((item): item is SlabSaleAllocationInput => item !== null);
+}
+
 export function applyTransactionMutation(
   snapshot: ErpReadSnapshot,
   input: TransactionInput
@@ -60,6 +98,23 @@ export function applyTransactionMutation(
   const dateStr = new Date(now).toISOString().split("T")[0]!;
   const txnId = "TXN-WEB-" + Math.random().toString(36).substring(2, 8).toUpperCase();
   const jeId = "JE-" + txnId;
+
+  const { type: normalizedType, saleCategory: normalizedSaleCategory } = normalizeVoucherType(
+    input.type,
+    input.saleCategory
+  );
+
+  const allocs: readonly SlabSaleAllocationInput[] =
+    input.slabAllocations && input.slabAllocations.length > 0
+      ? input.slabAllocations
+      : input.slabId && (input.squareFeet ?? 0) > 0
+        ? [{ slabId: input.slabId, sqft: input.squareFeet ?? 0 }]
+        : [];
+  const allocSuffix =
+    normalizedType === "SALE" && normalizedSaleCategory !== "RAW_BLOCK_SALE" && allocs.length > 0
+      ? encodeSlabAllocTag(allocs)
+      : "";
+  const combinedNotes = [input.notes?.trim(), allocSuffix].filter(Boolean).join(" ").trim() || null;
 
   const paymentStatus =
     (input.paidAmount ?? 0) >= input.amount - 0.01
@@ -72,7 +127,7 @@ export function applyTransactionMutation(
     id: txnId,
     date: now,
     dateString: dateStr,
-    type: input.type,
+    type: normalizedType,
     partyName: input.partyName ?? null,
     description: input.description,
     amount: input.amount,
@@ -81,20 +136,22 @@ export function applyTransactionMutation(
     targetCashAccountId: input.targetCashAccountId ?? null,
     stoneColor: input.stoneColor ?? null,
     blockNumber: input.blockNumber ?? null,
-    slabId: input.slabId ?? null,
+    slabId: input.slabId ?? allocs[0]?.slabId ?? null,
     vehicleNumber: input.vehicleNumber ?? null,
     weightTons: input.weightTons ?? null,
     ratePerTon: input.ratePerTon ?? null,
-    squareFeet: input.squareFeet ?? null,
+    squareFeet:
+      input.squareFeet ??
+      (allocs.length > 0 ? allocs.reduce((s, a) => s + a.sqft, 0) : null),
     ratePerSqft: input.ratePerSqft ?? null,
     freightAmount: input.freightAmount ?? null,
     paidAmount: input.paidAmount ?? 0,
-    notes: input.notes ?? null,
+    notes: combinedNotes,
     createdAt: now,
     isReversed: false,
     reversalOfTxnId: null,
     invoiceNumber: txnId,
-    saleCategory: input.saleCategory ?? null,
+    saleCategory: normalizedSaleCategory,
     parentInvoiceId: input.parentInvoiceId ?? null,
     paymentStatus,
     purchaseStatus: input.purchaseStatus ?? "FINALIZED",
@@ -128,8 +185,91 @@ export function applyTransactionMutation(
 
   let blockPurchaseCost = input.amount;
   const blockFreightCost = Math.max(0, input.freightAmount ?? 0);
+  let updatedRawBlocks = [...snapshot.rawBlocks];
+  let updatedFinishedSlabs = [...snapshot.finishedSlabs];
 
-  if (input.type === "PURCHASE" && input.blockNumber) {
+  const resolveCustomerAcc = (name: string): ErpAccount => {
+    const clean = name.trim() || "Customer";
+    const found = nextAccounts.find(
+      (a) =>
+        (a.partyType === "CUSTOMER" || a.subCategory === "RECEIVABLE") &&
+        a.name.toLowerCase().includes(clean.toLowerCase())
+    );
+    if (found) return found;
+    const sanitized = clean.toLowerCase().replace(/[^a-z0-9]/g, "_");
+    const acc: ErpAccount = {
+      id: "acc_cust_web_" + sanitized,
+      code: "1200",
+      name: `${clean} – Customer Receivable`,
+      category: "ASSET",
+      subCategory: "RECEIVABLE",
+      partyType: "CUSTOMER",
+      isSystem: false,
+      isActive: true,
+      openingBalance: 0,
+      version: 1,
+      idempotencyKey: "web_acc_cust_" + sanitized,
+    };
+    ensureAccount(acc);
+    return acc;
+  };
+
+  const resolveSupplierAcc = (name: string): ErpAccount => {
+    const clean = name.trim() || "Supplier";
+    const found = nextAccounts.find(
+      (a) =>
+        (a.partyType === "SUPPLIER" || a.subCategory === "PAYABLE") &&
+        a.partyType !== "CUTTING_COMPANY" &&
+        !a.id.startsWith("acc_cutter_") &&
+        a.id !== "acc_freight_payable" &&
+        a.name.toLowerCase().includes(clean.toLowerCase())
+    );
+    if (found) return found;
+    const sanitized = clean.toLowerCase().replace(/[^a-z0-9]/g, "_");
+    const acc: ErpAccount = {
+      id: "acc_supp_web_" + sanitized,
+      code: "2100",
+      name: `${clean} – Supplier Payable`,
+      category: "LIABILITY",
+      subCategory: "PAYABLE",
+      partyType: "SUPPLIER",
+      isSystem: false,
+      isActive: true,
+      openingBalance: 0,
+      version: 1,
+      idempotencyKey: "web_acc_supp_" + sanitized,
+    };
+    ensureAccount(acc);
+    return acc;
+  };
+
+  const resolveCutterAcc = (name: string): ErpAccount => {
+    const clean = name.trim() || "Cutting Company";
+    const found = nextAccounts.find(
+      (a) =>
+        (a.partyType === "CUTTING_COMPANY" || a.id.startsWith("acc_cutter_")) &&
+        a.name.toLowerCase().includes(clean.toLowerCase())
+    );
+    if (found) return found;
+    const sanitized = clean.toLowerCase().replace(/[^a-z0-9]/g, "_");
+    const acc: ErpAccount = {
+      id: "acc_cutter_" + sanitized,
+      code: "2120",
+      name: `${clean} – Cutting Payable`,
+      category: "LIABILITY",
+      subCategory: "PAYABLE",
+      partyType: "CUTTING_COMPANY",
+      isSystem: false,
+      isActive: true,
+      openingBalance: 0,
+      version: 1,
+      idempotencyKey: "web_acc_cutter_" + sanitized,
+    };
+    ensureAccount(acc);
+    return acc;
+  };
+
+  if (normalizedType === "PURCHASE" && input.blockNumber) {
     const isPending = (input.purchaseStatus ?? "FINALIZED") === "PENDING_RATE";
     const wTons = input.weightTons ?? 0;
     const rPerTon = input.ratePerTon ?? 0;
@@ -180,8 +320,6 @@ export function applyTransactionMutation(
         });
       }
     } else {
-      // Freight on every normal raw block purchase is ALWAYS paid immediately from the
-      // selected Cash/Bank account (Freight Payable must remain 0).
       const freightCashAccId =
         input.targetCashAccountId && input.targetCashAccountId.trim().length > 0
           ? input.targetCashAccountId
@@ -220,6 +358,20 @@ export function applyTransactionMutation(
         targetCashAccountId: effectiveFreightTargetId,
       };
 
+      ensureAccount({
+        id: "acc_inv_raw_blocks",
+        code: "1310",
+        name: "Raw Block Inventory",
+        category: "ASSET",
+        subCategory: "INVENTORY",
+        partyType: null,
+        isSystem: true,
+        isActive: true,
+        openingBalance: 0,
+        version: 1,
+        idempotencyKey: "sys_acc_inv_raw_blocks",
+      });
+
       newLines.push({
         id: `jl_${txnId}_1`,
         journalEntryId: jeId,
@@ -233,22 +385,7 @@ export function applyTransactionMutation(
 
       let idx = 1;
       if (supplierPayable > 0.01) {
-        const supplierName = input.partyName || "Supplier";
-        const supplierAcc =
-          nextAccounts.find((a) => a.name.includes(supplierName) && !a.id.startsWith("acc_cutter_") && a.id !== "acc_freight_payable") ?? {
-            id: "acc_supp_web_" + supplierName.toLowerCase().replace(/[^a-z0-9]/g, "_"),
-            code: "2100",
-            name: `${supplierName} – Supplier Payable`,
-            category: "LIABILITY",
-            subCategory: "PAYABLE",
-            partyType: "SUPPLIER",
-            isSystem: false,
-            isActive: true,
-            openingBalance: 0,
-            version: 1,
-            idempotencyKey: "web_acc_" + supplierName,
-          };
-        ensureAccount(supplierAcc);
+        const supplierAcc = resolveSupplierAcc(input.partyName || "Supplier");
         newLines.push({
           id: `jl_${txnId}_${idx + 1}`,
           journalEntryId: jeId,
@@ -285,128 +422,665 @@ export function applyTransactionMutation(
         });
       }
     }
-  } else if (input.type === "SALE") {
-    const saleAmount = input.amount;
-    if ((input.paidAmount ?? 0) > 0) {
+
+    const normBlk = input.blockNumber.trim().toUpperCase();
+    const existingBlk = updatedRawBlocks.find(
+      (b) => b.blockNumber.trim().toUpperCase() === normBlk && b.cuttingStatus !== "REVERSED"
+    );
+    if (existingBlk) {
+      const preservedFreight = blockFreightCost > 0 ? blockFreightCost : (existingBlk.freightCost ?? 0);
+      updatedRawBlocks = updatedRawBlocks.map((b) =>
+        b.blockNumber.trim().toUpperCase() === normBlk
+          ? {
+              ...b,
+              supplierName: input.partyName ?? b.supplierName,
+              weightTons: input.weightTons ?? b.weightTons,
+              ratePerTon: input.ratePerTon ?? b.ratePerTon,
+              purchaseCost: blockPurchaseCost,
+              freightCost: preservedFreight,
+              totalLandedCost: blockPurchaseCost + preservedFreight,
+              purchaseStatus: input.purchaseStatus ?? "FINALIZED",
+            }
+          : b
+      );
+    } else {
+      const newBlock: ErpRawBlock = {
+        blockNumber: input.blockNumber.trim(),
+        purchaseDate: now,
+        purchaseDateString: dateStr,
+        stoneColor: input.stoneColor ?? "Ziarat White",
+        vehicleNumber: input.vehicleNumber ?? "",
+        weightTons: input.weightTons ?? 20,
+        cuttingStatus: "RAW",
+        notes: input.notes ?? "",
+        cuttingCompany: null,
+        saleDateString: null,
+        producedSqft: 0,
+        purchaseStatus: input.purchaseStatus ?? "FINALIZED",
+        auditHistoryJson: "[]",
+        supplierName: input.partyName ?? "Supplier",
+        ratePerTon: input.ratePerTon ?? (input.purchaseStatus === "PENDING_RATE" ? 0 : 10000),
+        purchaseCost: blockPurchaseCost,
+        freightCost: blockFreightCost,
+        totalLandedCost: blockPurchaseCost + blockFreightCost,
+        cuttingCost: 0,
+        additionalCuttingCharges: 0,
+        totalProductionCost: 0,
+        saleAmount: null,
+        buyerName: null,
+        costPerSqft: 120,
+        provisionalRate: null,
+      };
+      updatedRawBlocks.unshift(newBlock);
+    }
+  } else if (normalizedType === "SALE") {
+    const saleAmount = Math.max(0, input.amount);
+    const paid = Math.min(saleAmount, Math.max(0, input.paidAmount ?? 0));
+    const receivable = Math.max(0, saleAmount - paid);
+    const custName = input.partyName?.trim() || "Customer";
+
+    if (paid > 0.001) {
       newLines.push({
-        id: `jl_${txnId}_1`,
+        id: `jl_${txnId}_${newLines.length + 1}`,
         journalEntryId: jeId,
         accountId: cashAccId,
         accountName: cashAccName,
-        debit: input.paidAmount ?? 0,
+        debit: paid,
         credit: 0,
-        description: "Cash received on sale",
-        lineIndex: 0,
+        description: `Cash received on sale from ${custName}`,
+        lineIndex: newLines.length,
       });
     }
-    const receivable = saleAmount - (input.paidAmount ?? 0);
     if (receivable > 0.01) {
-      const custName = input.partyName || "Customer";
-      const custAcc = nextAccounts.find((a) => a.name.includes(custName)) ?? {
-        id: "acc_cust_web_" + custName.toLowerCase().replace(/[^a-z0-9]/g, "_"),
-        code: "1200",
-        name: `${custName} – Customer Receivable`,
-        category: "ASSET",
-        subCategory: "RECEIVABLE",
-        partyType: "CUSTOMER",
-        isSystem: false,
-        isActive: true,
-        openingBalance: 0,
-        version: 1,
-        idempotencyKey: "web_acc_" + custName,
-      };
-      ensureAccount(custAcc);
+      const custAcc = resolveCustomerAcc(custName);
       newLines.push({
-        id: `jl_${txnId}_2`,
+        id: `jl_${txnId}_${newLines.length + 1}`,
         journalEntryId: jeId,
         accountId: custAcc.id,
         accountName: custAcc.name,
         debit: receivable,
         credit: 0,
-        description: "Customer receivable balance",
-        lineIndex: 1,
+        description: `Customer receivable balance from ${custName}`,
+        lineIndex: newLines.length,
       });
     }
-    newLines.push({
-      id: `jl_${txnId}_3`,
-      journalEntryId: jeId,
-      accountId: "acc_rev_sales",
-      accountName: "Sales Revenue",
-      debit: 0,
-      credit: saleAmount,
-      description: "Slab sale revenue",
-      lineIndex: 2,
-    });
-  } else {
-    newLines.push({
-      id: `jl_${txnId}_1`,
-      journalEntryId: jeId,
-      accountId: cashAccId,
-      accountName: cashAccName,
-      debit: input.type === "CUSTOMER_PAYMENT" ? input.amount : 0,
-      credit: input.type === "SUPPLIER_PAYMENT" || input.type === "EXPENSE" ? input.amount : 0,
-      description: input.description,
-      lineIndex: 0,
-    });
-    newLines.push({
-      id: `jl_${txnId}_2`,
-      journalEntryId: jeId,
-      accountId: "acc_rev_other",
-      accountName: "Other Income / Expense",
-      debit: input.type === "SUPPLIER_PAYMENT" || input.type === "EXPENSE" ? input.amount : 0,
-      credit: input.type === "CUSTOMER_PAYMENT" ? input.amount : 0,
-      description: input.description,
-      lineIndex: 1,
-    });
-  }
 
-  const updatedRawBlocks = [...snapshot.rawBlocks];
-  if (input.type === "PURCHASE" && input.blockNumber) {
-    const newBlock: ErpRawBlock = {
-      blockNumber: input.blockNumber,
-      purchaseDate: now,
-      purchaseDateString: dateStr,
-      stoneColor: input.stoneColor ?? "Ziarat White",
-      vehicleNumber: input.vehicleNumber ?? "",
-      weightTons: input.weightTons ?? 20,
-      cuttingStatus: "RAW",
-      notes: input.notes ?? "",
-      cuttingCompany: null,
-      saleDateString: null,
-      producedSqft: 0,
-      purchaseStatus: input.purchaseStatus ?? "FINALIZED",
-      auditHistoryJson: "[]",
-      supplierName: input.partyName ?? "Supplier",
-      ratePerTon: input.ratePerTon ?? (input.purchaseStatus === "PENDING_RATE" ? 0 : 10000),
-      purchaseCost: blockPurchaseCost,
-      freightCost: blockFreightCost,
-      totalLandedCost: blockPurchaseCost + blockFreightCost,
-      cuttingCost: 0,
-      additionalCuttingCharges: 0,
-      totalProductionCost: 0,
-      saleAmount: null,
-      buyerName: null,
-      costPerSqft: 120,
-      provisionalRate: null,
-    };
-    updatedRawBlocks.unshift(newBlock);
-  }
+    if (normalizedSaleCategory === "RAW_BLOCK_SALE") {
+      ensureAccount({
+        id: "acc_rev_raw_blocks",
+        code: "4020",
+        name: "Raw Block Sales Revenue",
+        category: "REVENUE",
+        subCategory: "SALES",
+        partyType: null,
+        isSystem: true,
+        isActive: true,
+        openingBalance: 0,
+        version: 1,
+        idempotencyKey: "sys_acc_rev_raw_blocks",
+      });
+      newLines.push({
+        id: `jl_${txnId}_${newLines.length + 1}`,
+        journalEntryId: jeId,
+        accountId: "acc_rev_raw_blocks",
+        accountName: "Raw Block Sales Revenue",
+        debit: 0,
+        credit: saleAmount,
+        description: `Raw Block Sale #${input.blockNumber ?? ""} to ${custName}`,
+        lineIndex: newLines.length,
+      });
 
-  let updatedFinishedSlabs = [...snapshot.finishedSlabs];
-  if (input.type === "SALE" && input.slabId && (input.squareFeet ?? 0) > 0) {
-    const qtySqft = input.squareFeet ?? 0;
-    updatedFinishedSlabs = updatedFinishedSlabs.map((slab) => {
-      if (slab.slabId !== input.slabId) return slab;
-      const newSold = Math.min(slab.totalSqft, slab.soldSqft + qtySqft);
-      const newAvailable = Math.max(0, slab.totalSqft - newSold);
-      const newStatus = newAvailable <= 0.01 ? "SOLD_OUT" : "PARTIALLY_SOLD";
-      return {
-        ...slab,
-        soldSqft: newSold,
-        availableSqft: newAvailable,
-        status: newStatus,
+      const normBlk = (input.blockNumber ?? "").trim().toUpperCase();
+      const targetBlk = updatedRawBlocks.find((b) => b.blockNumber.trim().toUpperCase() === normBlk);
+      if (targetBlk) {
+        const blockCost = targetBlk.totalLandedCost ?? targetBlk.purchaseCost ?? 0;
+        if (blockCost > 0.001) {
+          ensureAccount({
+            id: "acc_cogs_raw_blocks",
+            code: "5030",
+            name: "Raw Block Cost of Goods Sold",
+            category: "COGS",
+            subCategory: "DIRECT_COST",
+            partyType: null,
+            isSystem: true,
+            isActive: true,
+            openingBalance: 0,
+            version: 1,
+            idempotencyKey: "sys_acc_cogs_raw_blocks",
+          });
+          ensureAccount({
+            id: "acc_inv_raw_blocks",
+            code: "1310",
+            name: "Raw Block Inventory",
+            category: "ASSET",
+            subCategory: "INVENTORY",
+            partyType: null,
+            isSystem: true,
+            isActive: true,
+            openingBalance: 0,
+            version: 1,
+            idempotencyKey: "sys_acc_inv_raw_blocks",
+          });
+          newLines.push({
+            id: `jl_${txnId}_${newLines.length + 1}`,
+            journalEntryId: jeId,
+            accountId: "acc_cogs_raw_blocks",
+            accountName: "Raw Block Cost of Goods Sold",
+            debit: blockCost,
+            credit: 0,
+            description: `COGS for sold raw block ${targetBlk.blockNumber}`,
+            lineIndex: newLines.length,
+          });
+          newLines.push({
+            id: `jl_${txnId}_${newLines.length + 1}`,
+            journalEntryId: jeId,
+            accountId: "acc_inv_raw_blocks",
+            accountName: "Raw Block Inventory",
+            debit: 0,
+            credit: blockCost,
+            description: `Inventory reduction for sold raw block ${targetBlk.blockNumber}`,
+            lineIndex: newLines.length,
+          });
+        }
+        updatedRawBlocks = updatedRawBlocks.map((b) =>
+          b.blockNumber.trim().toUpperCase() === normBlk
+            ? {
+                ...b,
+                cuttingStatus: "SOLD_RAW",
+                saleDateString: dateStr,
+                saleAmount,
+                buyerName: custName,
+              }
+            : b
+        );
+      }
+    } else {
+      ensureAccount({
+        id: "acc_rev_sales",
+        code: "4010",
+        name: "Finished Slab Sales Revenue",
+        category: "REVENUE",
+        subCategory: "SALES",
+        partyType: null,
+        isSystem: true,
+        isActive: true,
+        openingBalance: 0,
+        version: 1,
+        idempotencyKey: "sys_acc_rev_sales",
+      });
+      newLines.push({
+        id: `jl_${txnId}_${newLines.length + 1}`,
+        journalEntryId: jeId,
+        accountId: "acc_rev_sales",
+        accountName: "Finished Slab Sales Revenue",
+        debit: 0,
+        credit: saleAmount,
+        description: `Slab sale revenue (${custName})`,
+        lineIndex: newLines.length,
+      });
+
+      let totalCogs = 0;
+      if (allocs.length > 0) {
+        const allocMap = new Map(allocs.map((a) => [a.slabId, a]));
+        updatedFinishedSlabs = updatedFinishedSlabs.map((slab) => {
+          const alloc = allocMap.get(slab.slabId);
+          if (!alloc || alloc.sqft <= 0) return slab;
+          const soldDelta = Math.min(slab.availableSqft, alloc.sqft);
+          const newSold = Math.min(slab.totalSqft, slab.soldSqft + soldDelta);
+          const newAvailable = Math.max(0, slab.totalSqft - newSold);
+          const newStatus =
+            newAvailable <= 0.01 ? "SOLD_OUT" : newSold > 0.01 ? "PARTIALLY_SOLD" : "IN_STOCK";
+          const nextPieces =
+            newAvailable <= 0.01
+              ? 0
+              : alloc.pieces && alloc.pieces > 0
+                ? Math.max(1, slab.quantityPieces - alloc.pieces)
+                : slab.availableSqft > 0
+                  ? Math.max(1, Math.round(slab.quantityPieces * (newAvailable / slab.availableSqft)))
+                  : slab.quantityPieces;
+          const unitCost = slab.costPerSqft ?? 0;
+          totalCogs += soldDelta * unitCost;
+          return {
+            ...slab,
+            soldSqft: newSold,
+            availableSqft: newAvailable,
+            quantityPieces: nextPieces,
+            status: newStatus,
+            totalValuation: newAvailable * unitCost,
+          };
+        });
+      }
+
+      if (totalCogs > 0.001) {
+        ensureAccount({
+          id: "acc_cogs_stone",
+          code: "5010",
+          name: "Finished Slab Cost of Goods Sold",
+          category: "COGS",
+          subCategory: "DIRECT_COST",
+          partyType: null,
+          isSystem: true,
+          isActive: true,
+          openingBalance: 0,
+          version: 1,
+          idempotencyKey: "sys_acc_cogs_stone",
+        });
+        ensureAccount({
+          id: "acc_inv_finished_slabs",
+          code: "1320",
+          name: "Finished Slab Inventory",
+          category: "ASSET",
+          subCategory: "INVENTORY",
+          partyType: null,
+          isSystem: true,
+          isActive: true,
+          openingBalance: 0,
+          version: 1,
+          idempotencyKey: "sys_acc_inv_finished_slabs",
+        });
+        newLines.push({
+          id: `jl_${txnId}_${newLines.length + 1}`,
+          journalEntryId: jeId,
+          accountId: "acc_cogs_stone",
+          accountName: "Finished Slab Cost of Goods Sold",
+          debit: totalCogs,
+          credit: 0,
+          description: `COGS for sold slabs (${allocs.map((a) => a.slabId).join(",")})`,
+          lineIndex: newLines.length,
+        });
+        newLines.push({
+          id: `jl_${txnId}_${newLines.length + 1}`,
+          journalEntryId: jeId,
+          accountId: "acc_inv_finished_slabs",
+          accountName: "Finished Slab Inventory",
+          debit: 0,
+          credit: totalCogs,
+          description: `Inventory reduction for sold slabs`,
+          lineIndex: newLines.length,
+        });
+      }
+    }
+  } else if (normalizedType === "CUSTOMER_PAYMENT") {
+    const custAcc = resolveCustomerAcc(input.partyName || "Customer");
+    newLines.push(
+      {
+        id: `jl_${txnId}_1`,
+        journalEntryId: jeId,
+        accountId: cashAccId,
+        accountName: cashAccName,
+        debit: input.amount,
+        credit: 0,
+        description: `Payment received from ${input.partyName ?? "Customer"}`,
+        lineIndex: 0,
+      },
+      {
+        id: `jl_${txnId}_2`,
+        journalEntryId: jeId,
+        accountId: custAcc.id,
+        accountName: custAcc.name,
+        debit: 0,
+        credit: input.amount,
+        description: `Payment received from ${input.partyName ?? "Customer"}`,
+        lineIndex: 1,
+      }
+    );
+  } else if (normalizedType === "SUPPLIER_PAYMENT") {
+    const party = input.partyName || "Supplier";
+    const isCutter =
+      (input.notes ?? "").toLowerCase().includes("cutter") ||
+      nextAccounts.some(
+        (a) =>
+          (a.partyType === "CUTTING_COMPANY" || a.id.startsWith("acc_cutter_")) &&
+          a.name.toLowerCase().includes(party.toLowerCase())
+      );
+    const payableAcc = isCutter ? resolveCutterAcc(party) : resolveSupplierAcc(party);
+    newLines.push(
+      {
+        id: `jl_${txnId}_1`,
+        journalEntryId: jeId,
+        accountId: payableAcc.id,
+        accountName: payableAcc.name,
+        debit: input.amount,
+        credit: 0,
+        description: `Payment made to ${party}`,
+        lineIndex: 0,
+      },
+      {
+        id: `jl_${txnId}_2`,
+        journalEntryId: jeId,
+        accountId: cashAccId,
+        accountName: cashAccName,
+        debit: 0,
+        credit: input.amount,
+        description: `Cash paid to ${party}`,
+        lineIndex: 1,
+      }
+    );
+  } else if (normalizedType === "CASH_RECEIVED" || normalizedType === "OTHER_INCOME") {
+    ensureAccount({
+      id: "acc_rev_other",
+      code: "4090",
+      name: "Other Income",
+      category: "REVENUE",
+      subCategory: "OTHER",
+      partyType: null,
+      isSystem: true,
+      isActive: true,
+      openingBalance: 0,
+      version: 1,
+      idempotencyKey: "sys_acc_rev_other",
+    });
+    newLines.push(
+      {
+        id: `jl_${txnId}_1`,
+        journalEntryId: jeId,
+        accountId: cashAccId,
+        accountName: cashAccName,
+        debit: input.amount,
+        credit: 0,
+        description: input.description,
+        lineIndex: 0,
+      },
+      {
+        id: `jl_${txnId}_2`,
+        journalEntryId: jeId,
+        accountId: "acc_rev_other",
+        accountName: "Other Income",
+        debit: 0,
+        credit: input.amount,
+        description: input.description,
+        lineIndex: 1,
+      }
+    );
+  } else if (normalizedType === "CASH_EXPENSE" || normalizedType === "OTHER_EXPENSE" || normalizedType === "EXPENSE") {
+    const expLabel = input.description.trim() || input.partyName?.trim() || "General Expense";
+    const expSan = expLabel.toLowerCase().replace(/[^a-z0-9]/g, "_").slice(0, 32);
+    const expAcc =
+      nextAccounts.find(
+        (a) => a.category === "EXPENSE" && a.name.toLowerCase().includes(expLabel.toLowerCase())
+      ) ??
+      {
+        id: `acc_exp_${expSan || "general"}`,
+        code: "5290",
+        name: expLabel,
+        category: "EXPENSE",
+        subCategory: "OPERATING_EXPENSE",
+        partyType: null,
+        isSystem: false,
+        isActive: true,
+        openingBalance: 0,
+        version: 1,
+        idempotencyKey: `web_acc_exp_${expSan || "general"}`,
       };
+    ensureAccount(expAcc);
+    newLines.push(
+      {
+        id: `jl_${txnId}_1`,
+        journalEntryId: jeId,
+        accountId: expAcc.id,
+        accountName: expAcc.name,
+        debit: input.amount,
+        credit: 0,
+        description: input.description,
+        lineIndex: 0,
+      },
+      {
+        id: `jl_${txnId}_2`,
+        journalEntryId: jeId,
+        accountId: cashAccId,
+        accountName: cashAccName,
+        debit: 0,
+        credit: input.amount,
+        description: `Paid from ${cashAccName} for ${input.description}`,
+        lineIndex: 1,
+      }
+    );
+  } else if (normalizedType === "FREIGHT") {
+    ensureAccount({
+      id: "acc_exp_freight",
+      code: "5210",
+      name: "Freight & Transportation Expense",
+      category: "EXPENSE",
+      subCategory: "FREIGHT",
+      partyType: null,
+      isSystem: true,
+      isActive: true,
+      openingBalance: 0,
+      version: 1,
+      idempotencyKey: "sys_acc_exp_freight",
     });
+    finalTxn = {
+      ...finalTxn,
+      paymentMethod: "Cash",
+      freightAmount: input.amount,
+      paidAmount: input.amount,
+      paymentStatus: input.amount > 0 ? "PAID" : "UNPAID",
+    };
+    newLines.push(
+      {
+        id: `jl_${txnId}_1`,
+        journalEntryId: jeId,
+        accountId: "acc_exp_freight",
+        accountName: "Freight & Transportation Expense",
+        debit: input.amount,
+        credit: 0,
+        description: `Freight for ${input.blockNumber ?? "Stone"}: ${input.description}`,
+        lineIndex: 0,
+      },
+      {
+        id: `jl_${txnId}_2`,
+        journalEntryId: jeId,
+        accountId: cashAccId,
+        accountName: cashAccName,
+        debit: 0,
+        credit: input.amount,
+        description: `Paid freight from ${cashAccName}`,
+        lineIndex: 1,
+      }
+    );
+  } else if (normalizedType === "CUTTING_CHARGES") {
+    const cutterName = input.partyName?.trim() || "Cutting Company";
+    const cutterAcc = resolveCutterAcc(cutterName);
+    ensureAccount({
+      id: "acc_cogs_cutting",
+      code: "5020",
+      name: "Cutting & Processing Cost",
+      category: "COGS",
+      subCategory: "CUTTING_EXPENSE",
+      partyType: null,
+      isSystem: true,
+      isActive: true,
+      openingBalance: 0,
+      version: 1,
+      idempotencyKey: "sys_acc_cogs_cutting",
+    });
+    const paid = Math.min(input.amount, Math.max(0, input.paidAmount ?? 0));
+    newLines.push(
+      {
+        id: `jl_${txnId}_1`,
+        journalEntryId: jeId,
+        accountId: "acc_cogs_cutting",
+        accountName: "Cutting & Processing Cost",
+        debit: input.amount,
+        credit: 0,
+        description: `Cutting charges for block ${input.blockNumber ?? ""} at ${cutterName}`,
+        lineIndex: 0,
+      },
+      {
+        id: `jl_${txnId}_2`,
+        journalEntryId: jeId,
+        accountId: cutterAcc.id,
+        accountName: cutterAcc.name,
+        debit: 0,
+        credit: input.amount,
+        description: `Cutting bill for block ${input.blockNumber ?? ""} at ${cutterName}`,
+        lineIndex: 1,
+      }
+    );
+    if (paid > 0.001) {
+      newLines.push(
+        {
+          id: `jl_${txnId}_3`,
+          journalEntryId: jeId,
+          accountId: cutterAcc.id,
+          accountName: cutterAcc.name,
+          debit: paid,
+          credit: 0,
+          description: `Payment made for cutting to ${cutterName}`,
+          lineIndex: 2,
+        },
+        {
+          id: `jl_${txnId}_4`,
+          journalEntryId: jeId,
+          accountId: cashAccId,
+          accountName: cashAccName,
+          debit: 0,
+          credit: paid,
+          description: `Cash payment for cutting to ${cutterName}`,
+          lineIndex: 3,
+        }
+      );
+    }
+  } else if (normalizedType === "STOCK_ADJUSTMENT") {
+    ensureAccount({
+      id: "acc_exp_stock_adjustment",
+      code: "5300",
+      name: "Stock Adjustment Expense",
+      category: "EXPENSE",
+      subCategory: "OTHER",
+      partyType: null,
+      isSystem: true,
+      isActive: true,
+      openingBalance: 0,
+      version: 1,
+      idempotencyKey: "sys_acc_exp_stock_adjustment",
+    });
+    const isRaw = Boolean(input.blockNumber && !input.slabId);
+    const invAccId = isRaw ? "acc_inv_raw_blocks" : "acc_inv_finished_slabs";
+    const invAccName = isRaw ? "Raw Block Inventory" : "Finished Slab Inventory";
+    newLines.push(
+      {
+        id: `jl_${txnId}_1`,
+        journalEntryId: jeId,
+        accountId: "acc_exp_stock_adjustment",
+        accountName: "Stock Adjustment Expense",
+        debit: input.amount,
+        credit: 0,
+        description: `Stock Adjustment: ${input.description}`,
+        lineIndex: 0,
+      },
+      {
+        id: `jl_${txnId}_2`,
+        journalEntryId: jeId,
+        accountId: invAccId,
+        accountName: invAccName,
+        debit: 0,
+        credit: input.amount,
+        description: `Adjustment for ${input.blockNumber ?? input.slabId ?? "inventory"}`,
+        lineIndex: 1,
+      }
+    );
+  } else if (normalizedType === "OWNER_INVESTMENT") {
+    const ownerAccId = cashAccId.includes("salman") ? "acc_equity_salman" : "acc_equity_muhammad";
+    const ownerAcc = ensureAccount({
+      id: ownerAccId,
+      code: ownerAccId.includes("salman") ? "3020" : "3010",
+      name: ownerAccId.includes("salman") ? "Salman Capital" : "Muhammad Capital",
+      category: "EQUITY",
+      subCategory: "CAPITAL",
+      partyType: null,
+      isSystem: true,
+      isActive: true,
+      openingBalance: 0,
+      version: 1,
+      idempotencyKey: `sys_${ownerAccId}`,
+    }) ?? nextAccounts.find((a) => a.id === ownerAccId);
+    const ownerAccName = nextAccounts.find((a) => a.id === ownerAccId)?.name ?? "Owner Capital";
+    void ownerAcc;
+    newLines.push(
+      {
+        id: `jl_${txnId}_1`,
+        journalEntryId: jeId,
+        accountId: cashAccId,
+        accountName: cashAccName,
+        debit: input.amount,
+        credit: 0,
+        description: "Owner capital contribution",
+        lineIndex: 0,
+      },
+      {
+        id: `jl_${txnId}_2`,
+        journalEntryId: jeId,
+        accountId: ownerAccId,
+        accountName: ownerAccName,
+        debit: 0,
+        credit: input.amount,
+        description: "Capital investment by owner",
+        lineIndex: 1,
+      }
+    );
+  } else if (normalizedType === "OWNER_WITHDRAWAL") {
+    ensureAccount({
+      id: "acc_equity_drawings",
+      code: "3050",
+      name: "Owner Drawings",
+      category: "EQUITY",
+      subCategory: "DRAWINGS",
+      partyType: null,
+      isSystem: true,
+      isActive: true,
+      openingBalance: 0,
+      version: 1,
+      idempotencyKey: "sys_acc_equity_drawings",
+    });
+    newLines.push(
+      {
+        id: `jl_${txnId}_1`,
+        journalEntryId: jeId,
+        accountId: "acc_equity_drawings",
+        accountName: "Owner Drawings",
+        debit: input.amount,
+        credit: 0,
+        description: "Owner withdrawal",
+        lineIndex: 0,
+      },
+      {
+        id: `jl_${txnId}_2`,
+        journalEntryId: jeId,
+        accountId: cashAccId,
+        accountName: cashAccName,
+        debit: 0,
+        credit: input.amount,
+        description: `Cash withdrawal from ${cashAccName}`,
+        lineIndex: 1,
+      }
+    );
+  } else if (normalizedType === "CASH_TRANSFER") {
+    const targetAccId = input.targetCashAccountId?.trim() || "acc_cash_salman";
+    const targetAccName =
+      nextAccounts.find((a) => a.id === targetAccId)?.name ?? "Target Cash / Bank Account";
+    newLines.push(
+      {
+        id: `jl_${txnId}_1`,
+        journalEntryId: jeId,
+        accountId: targetAccId,
+        accountName: targetAccName,
+        debit: input.amount,
+        credit: 0,
+        description: `Transfer received from ${cashAccName}`,
+        lineIndex: 0,
+      },
+      {
+        id: `jl_${txnId}_2`,
+        journalEntryId: jeId,
+        accountId: cashAccId,
+        accountName: cashAccName,
+        debit: 0,
+        credit: input.amount,
+        description: `Transfer sent to ${targetAccName}`,
+        lineIndex: 1,
+      }
+    );
   }
 
   return {
@@ -559,20 +1233,52 @@ export function applyTransactionReversal(
               }
             : b
         )
-      : snapshot.rawBlocks;
+      : targetTxn.type === "SALE" &&
+          targetTxn.saleCategory === "RAW_BLOCK_SALE" &&
+          targetTxn.blockNumber
+        ? snapshot.rawBlocks.map((b) =>
+            b.blockNumber === targetTxn.blockNumber && b.cuttingStatus === "SOLD_RAW"
+              ? {
+                  ...b,
+                  cuttingStatus: "RAW",
+                  saleDateString: null,
+                  saleAmount: null,
+                  buyerName: null,
+                }
+              : b
+          )
+        : snapshot.rawBlocks;
+
+  const decodedAllocs = decodeSlabAllocTag(targetTxn.notes);
+  const allocReversalMap = new Map<string, number>();
+  if (decodedAllocs.length > 0) {
+    for (const a of decodedAllocs) {
+      allocReversalMap.set(a.slabId, (allocReversalMap.get(a.slabId) ?? 0) + a.sqft);
+    }
+  } else if (targetTxn.slabId && (targetTxn.squareFeet ?? 0) > 0) {
+    allocReversalMap.set(targetTxn.slabId, targetTxn.squareFeet ?? 0);
+  }
 
   const updatedFinishedSlabs =
-    targetTxn.type === "SALE" && targetTxn.slabId && (targetTxn.squareFeet ?? 0) > 0
+    targetTxn.type === "SALE" && allocReversalMap.size > 0
       ? snapshot.finishedSlabs.map((slab) => {
-          if (slab.slabId !== targetTxn.slabId) return slab;
-          const restoredSold = Math.max(0, slab.soldSqft - (targetTxn.squareFeet ?? 0));
+          const restoreSqft = allocReversalMap.get(slab.slabId);
+          if (!restoreSqft || restoreSqft <= 0) return slab;
+          const restoredSold = Math.max(0, slab.soldSqft - restoreSqft);
           const restoredAvail = Math.min(slab.totalSqft, slab.totalSqft - restoredSold);
-          const restoredStatus = restoredSold <= 0.01 ? "IN_STOCK" : "PARTIALLY_SOLD";
+          const restoredStatus =
+            restoredAvail <= 0.01
+              ? "SOLD_OUT"
+              : restoredSold <= 0.01
+                ? "IN_STOCK"
+                : "PARTIALLY_SOLD";
+          const unitCost = slab.costPerSqft ?? 0;
           return {
             ...slab,
             soldSqft: restoredSold,
             availableSqft: restoredAvail,
             status: restoredStatus,
+            totalValuation: restoredAvail * unitCost,
           };
         })
       : snapshot.finishedSlabs;

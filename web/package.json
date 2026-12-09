@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/membership.test.js test/readRepository.test.js test/emulatorSafety.test.js test/twoWaySync.test.js test/historicalMigration.test.js",
+    "test": "node --test test/membership.test.js test/readRepository.test.js test/emulatorSafety.test.js test/twoWaySync.test.js test/historicalMigration.test.js test/parityAndAggregate.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

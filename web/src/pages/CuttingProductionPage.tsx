@@ -1,33 +1,21 @@
 import { useState } from "react";
+import { Layers, Scissors } from "lucide-react";
 import { DataStateGuard, ModuleToolbar } from "../components/DataStateGuard";
+import { DispatchCuttingModal, ProduceSlabsModal } from "../components/ErpWorkflowModals";
 import { useErpData } from "../context/ErpDataContext";
-import { formatNumber, formatPkr, formatEpochDate } from "../services/erpAccounting";
-import type { ErpRouteId } from "../types/erp";
+import { formatEpochDate, formatNumber, formatPkr } from "../services/erpAccounting";
+import type { ErpCuttingRecord, ErpRouteId } from "../types/erp";
 
 interface CuttingProductionPageProps {
   readonly onNavigate: (route: ErpRouteId) => void;
 }
 
 export function CuttingProductionPage({ onNavigate }: CuttingProductionPageProps) {
-  const { cutterSummaries, completeCuttingRecord } = useErpData();
+  const { cutterSummaries, slabProductionMode } = useErpData();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("ALL");
-  const [completingRecordId, setCompletingRecordId] = useState<string | null>(null);
-  const [producedSqftInput, setProducedSqftInput] = useState(1200);
-  const [wasteTonsInput, setWasteTonsInput] = useState(1.5);
-  const [costInput, setCostInput] = useState(150000);
-
-  const handleCompleteSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!completingRecordId) return;
-    completeCuttingRecord(
-      completingRecordId,
-      Number(producedSqftInput),
-      Number(wasteTonsInput),
-      Number(costInput)
-    );
-    setCompletingRecordId(null);
-  };
+  const [completingRecord, setCompletingRecord] = useState<ErpCuttingRecord | null>(null);
+  const [showDispatchModal, setShowDispatchModal] = useState(false);
 
   return (
     <DataStateGuard
@@ -53,80 +41,37 @@ export function CuttingProductionPage({ onNavigate }: CuttingProductionPageProps
           <div style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
             <ModuleToolbar
               title="Gang Saw Cutting & Production Dispatches"
-              subtitle={`${filtered.length} cutting records · ${formatNumber(totalProduced, 1)} sqft produced${showFinancials ? ` · Total Cutting Cost ${formatPkr(totalCost)}` : ""}`}
+              subtitle={`${filtered.length} cutting records · ${formatNumber(totalProduced, 1)} sqft produced · Mode: ${slabProductionMode}${showFinancials ? ` · Total Cutting Cost ${formatPkr(totalCost)}` : ""}`}
               showFinancials={showFinancials}
             />
 
-            {completingRecordId && (
-              <div
-                style={{
-                  position: "fixed",
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  backgroundColor: "rgba(0,0,0,0.6)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  zIndex: 1000,
-                }}
-              >
-                <div
-                  className="card"
-                  style={{ width: "460px", maxWidth: "90%", backgroundColor: "var(--bg-card)", padding: "24px" }}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", flexWrap: "wrap" }}>
+              {showFinancials && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  data-testid="cutting_dispatch_btn"
+                  onClick={() => setShowDispatchModal(true)}
                 >
-                  <h3 style={{ marginTop: 0, marginBottom: "16px" }}>Complete Cutting Yield & Generate Slabs</h3>
-                  <form onSubmit={handleCompleteSubmit} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-                    <div>
-                      <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Record ID</label>
-                      <input type="text" className="erp-input" value={completingRecordId} disabled style={{ width: "100%" }} />
-                    </div>
-                    <div>
-                      <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Produced Finished Slabs (Sqft)</label>
-                      <input
-                        type="number"
-                        className="erp-input"
-                        value={producedSqftInput}
-                        onChange={(e) => setProducedSqftInput(Number(e.target.value))}
-                        style={{ width: "100%" }}
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Waste / Sawdust (Tons)</label>
-                      <input
-                        type="number"
-                        className="erp-input"
-                        step="0.1"
-                        value={wasteTonsInput}
-                        onChange={(e) => setWasteTonsInput(Number(e.target.value))}
-                        style={{ width: "100%" }}
-                      />
-                    </div>
-                    {showFinancials && (
-                      <div>
-                        <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Total Cutting Cost (PKR)</label>
-                        <input
-                          type="number"
-                          className="erp-input"
-                          value={costInput}
-                          onChange={(e) => setCostInput(Number(e.target.value))}
-                          style={{ width: "100%" }}
-                        />
-                      </div>
-                    )}
-                    <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "12px" }}>
-                      <button type="button" className="btn" onClick={() => setCompletingRecordId(null)}>
-                        Cancel
-                      </button>
-                      <button type="submit" className="btn btn-primary">
-                        Record Yield & Generate Slab Lots
-                      </button>
-                    </div>
-                  </form>
-                </div>
-              </div>
+                  <Scissors size={14} />
+                  + Dispatch Block to Cutting
+                </button>
+              )}
+            </div>
+
+            {showDispatchModal && (
+              <DispatchCuttingModal
+                snapshot={snapshot}
+                onClose={() => setShowDispatchModal(false)}
+              />
+            )}
+
+            {completingRecord && (
+              <ProduceSlabsModal
+                snapshot={snapshot}
+                initialRecord={completingRecord}
+                onClose={() => setCompletingRecord(null)}
+              />
             )}
 
             {showFinancials && cutterSummaries.length > 0 && (
@@ -217,7 +162,7 @@ export function CuttingProductionPage({ onNavigate }: CuttingProductionPageProps
                       <th>Dispatch Date</th>
                       <th className="text-right">Dispatch Tons</th>
                       <th className="text-right">Produced Sqft</th>
-                      <th className="text-right">Waste (t / sqft)</th>
+                      <th className="text-right">Waste (t)</th>
                       {showFinancials && <th className="text-right">Cutting Cost</th>}
                       {showFinancials && <th className="text-right">Paid</th>}
                       <th>Status</th>
@@ -280,9 +225,9 @@ export function CuttingProductionPage({ onNavigate }: CuttingProductionPageProps
                                 type="button"
                                 className="btn btn-primary"
                                 style={{ padding: "4px 8px", fontSize: "11px" }}
-                                onClick={() => setCompletingRecordId(r.id)}
+                                onClick={() => setCompletingRecord(r)}
                               >
-                                Complete Yield
+                                <Layers size={12} /> Add Slabs / Complete
                               </button>
                             )}
                           </td>

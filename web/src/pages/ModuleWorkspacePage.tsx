@@ -1,7 +1,8 @@
-import { CheckCircle2, Database, Lock, ShieldCheck } from "lucide-react";
+import { CheckCircle2, Database, Layers, Lock, ShieldCheck, ShoppingBag } from "lucide-react";
 import { HistoricalMigrationPanel } from "../components/HistoricalMigrationPanel";
 import { firebaseProjectMetadata, firebaseRuntime } from "../config/firebase";
 import { useAuth } from "../context/AuthContext";
+import { useErpData } from "../context/ErpDataContext";
 import { isEmulatorEnvironment } from "../services/firestoreSyncService";
 import type { ErpRouteId } from "../types/erp";
 import { AccountsLedgersPage } from "./AccountsLedgersPage";
@@ -22,6 +23,7 @@ interface ModuleWorkspacePageProps {
 
 export function ModuleWorkspacePage({ route, onNavigate }: ModuleWorkspacePageProps) {
   const { authStatus, authorization, missingEnvVars } = useAuth();
+  const { slabProductionMode, slabSaleMode, setSlabProductionMode, setSlabSaleMode } = useErpData();
 
   if (route === "dashboard") {
     return <DashboardPage onNavigate={onNavigate} />;
@@ -121,6 +123,98 @@ export function ModuleWorkspacePage({ route, onNavigate }: ModuleWorkspacePagePr
 
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
+        <div className="card" data-testid="workflow_modes_settings_card">
+          <div className="card-header">
+            <div>
+              <h2 className="card-title">Finished Slabs Workflow Modes</h2>
+              <p className="card-subtitle">
+                Independently choose Dimension Mode or Aggregate Sqft Mode for production and sales
+              </p>
+            </div>
+            <span className="status-pill spark">Synced With Android Preferences</span>
+          </div>
+
+          <div className="split-grid-2">
+            <div
+              style={{
+                border: "1px solid var(--border-subtle, #333)",
+                borderRadius: "10px",
+                padding: "14px",
+                display: "flex",
+                flexDirection: "column",
+                gap: "10px",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", fontWeight: 700 }}>
+                <Layers size={16} style={{ color: "var(--gold-primary)" }} />
+                1. Finished Slab Production
+              </div>
+              <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                <strong>Dimension Mode:</strong> Enter each slab lot&apos;s length and standard width; sqft calculates automatically.
+                <br />
+                <strong>Aggregate Sqft Mode:</strong> Select block, enter total number of slabs and total produced sqft directly.
+              </div>
+              <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  data-testid="prod_mode_dimension"
+                  className={slabProductionMode === "DIMENSION" ? "btn btn-primary" : "btn"}
+                  onClick={() => setSlabProductionMode("DIMENSION")}
+                >
+                  Dimension Mode {slabProductionMode === "DIMENSION" ? "✓" : ""}
+                </button>
+                <button
+                  type="button"
+                  data-testid="prod_mode_aggregate"
+                  className={slabProductionMode === "AGGREGATE" ? "btn btn-primary" : "btn"}
+                  onClick={() => setSlabProductionMode("AGGREGATE")}
+                >
+                  Aggregate Sqft Mode {slabProductionMode === "AGGREGATE" ? "✓" : ""}
+                </button>
+              </div>
+            </div>
+
+            <div
+              style={{
+                border: "1px solid var(--border-subtle, #333)",
+                borderRadius: "10px",
+                padding: "14px",
+                display: "flex",
+                flexDirection: "column",
+                gap: "10px",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", fontWeight: 700 }}>
+                <ShoppingBag size={16} style={{ color: "var(--gold-primary)" }} />
+                2. Finished Slab Sale
+              </div>
+              <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                <strong>Existing Mode:</strong> Select individual slab lots and specify sold sqft per lot.
+                <br />
+                <strong>Aggregate Sqft Mode:</strong> Select finished stock and enter total sqft sold, rate per sqft, and customer.
+              </div>
+              <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  data-testid="sale_mode_dimension"
+                  className={slabSaleMode === "DIMENSION" ? "btn btn-primary" : "btn"}
+                  onClick={() => setSlabSaleMode("DIMENSION")}
+                >
+                  Existing (Dimension) {slabSaleMode === "DIMENSION" ? "✓" : ""}
+                </button>
+                <button
+                  type="button"
+                  data-testid="sale_mode_aggregate"
+                  className={slabSaleMode === "AGGREGATE" ? "btn btn-primary" : "btn"}
+                  onClick={() => setSlabSaleMode("AGGREGATE")}
+                >
+                  Aggregate Sqft Mode {slabSaleMode === "AGGREGATE" ? "✓" : ""}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div className="card">
           <div className="card-header">
             <div>

@@ -8,6 +8,8 @@ import type {
   ErpJournalEntry,
   ErpJournalLine,
   ErpRawBlock,
+  ErpSlabWidth,
+  ErpStoneColor,
   ErpTransaction,
   OrganizationAuthorization,
   WebQueuedMutation,
@@ -16,8 +18,13 @@ import type {
 import type { TransactionFieldUpdate } from "./erpTransactionEngine.ts";
 import {
   syncCuttingCompletionToFirestore,
+  syncDispatchCuttingToFirestore,
+  syncMultiCuttingCompletionToFirestore,
   syncRawBlockWeightFreightEditToFirestore,
   syncReversalToFirestore,
+  syncSlabAdjustmentToFirestore,
+  syncSlabWidthToFirestore,
+  syncStoneColorToFirestore,
   syncTransactionBundleToFirestore,
   updateTransactionInFirestore,
   type WebSyncMutationResult,
@@ -71,6 +78,7 @@ export type WebQueuedMutationPayload =
       readonly journalLines: readonly ErpJournalLine[];
       readonly rawBlock: ErpRawBlock | null;
       readonly updatedSlab: ErpFinishedSlab | null;
+      readonly updatedSlabs?: readonly ErpFinishedSlab[] | undefined;
       readonly createdAccounts?: readonly ErpAccount[] | undefined;
     }
   | {
@@ -87,6 +95,7 @@ export type WebQueuedMutationPayload =
       readonly reversalJournalLines: readonly ErpJournalLine[];
       readonly updatedRawBlock: ErpRawBlock | null;
       readonly updatedSlab: ErpFinishedSlab | null;
+      readonly updatedSlabs?: readonly ErpFinishedSlab[] | undefined;
     }
   | {
       readonly kind: "CUTTING_COMPLETION";
@@ -104,6 +113,44 @@ export type WebQueuedMutationPayload =
       readonly updatedSlabs: readonly ErpFinishedSlab[];
       readonly createdAccounts?: readonly ErpAccount[] | undefined;
       readonly auditLog: ErpAuditLog | null;
+    }
+  | {
+      readonly kind: "DISPATCH_CUTTING";
+      readonly cuttingRecord: ErpCuttingRecord;
+      readonly updatedRawBlock: ErpRawBlock;
+      readonly txn: ErpTransaction;
+      readonly journalEntry: ErpJournalEntry | null;
+      readonly journalLines: readonly ErpJournalLine[];
+      readonly createdAccounts?: readonly ErpAccount[] | undefined;
+      readonly auditLog: ErpAuditLog | null;
+    }
+  | {
+      readonly kind: "MULTI_CUTTING_COMPLETION";
+      readonly updatedRecord: ErpCuttingRecord;
+      readonly isNewRecord?: boolean | undefined;
+      readonly updatedRawBlock: ErpRawBlock;
+      readonly createdSlabs: readonly ErpFinishedSlab[];
+      readonly updatedExistingSlabs?: readonly ErpFinishedSlab[] | undefined;
+      readonly journalEntry?: ErpJournalEntry | null | undefined;
+      readonly journalLines?: readonly ErpJournalLine[] | undefined;
+      readonly auditLog: ErpAuditLog | null;
+    }
+  | {
+      readonly kind: "SLAB_ADJUSTMENT";
+      readonly updatedSlab: ErpFinishedSlab;
+      readonly txn: ErpTransaction | null;
+      readonly journalEntry: ErpJournalEntry | null;
+      readonly journalLines: readonly ErpJournalLine[];
+      readonly createdAccounts?: readonly ErpAccount[] | undefined;
+      readonly auditLog: ErpAuditLog | null;
+    }
+  | {
+      readonly kind: "STONE_COLOR_UPSERT";
+      readonly stoneColor: ErpStoneColor;
+    }
+  | {
+      readonly kind: "SLAB_WIDTH_UPSERT";
+      readonly slabWidth: ErpSlabWidth;
     };
 
 function isValidQueuedItem(candidate: unknown): candidate is WebQueuedMutation {
@@ -253,6 +300,9 @@ export function getWebQueueProtectedEntityIds(
       if (parsed.kind === "TRANSACTION_CREATE") {
         if (parsed.rawBlock) rawBlocks.add(parsed.rawBlock.blockNumber);
         if (parsed.updatedSlab) finishedSlabs.add(parsed.updatedSlab.slabId);
+        if (parsed.updatedSlabs) {
+          for (const sl of parsed.updatedSlabs) finishedSlabs.add(sl.slabId);
+        }
         if (parsed.createdAccounts) {
           for (const acc of parsed.createdAccounts) accounts.add(acc.id);
         }
@@ -261,6 +311,9 @@ export function getWebQueueProtectedEntityIds(
         transactions.add(parsed.reversalTxn.id);
         if (parsed.updatedRawBlock) rawBlocks.add(parsed.updatedRawBlock.blockNumber);
         if (parsed.updatedSlab) finishedSlabs.add(parsed.updatedSlab.slabId);
+        if (parsed.updatedSlabs) {
+          for (const sl of parsed.updatedSlabs) finishedSlabs.add(sl.slabId);
+        }
       } else if (parsed.kind === "CUTTING_COMPLETION") {
         cuttingRecords.add(parsed.updatedRecord.id);
         if (parsed.createdSlab) finishedSlabs.add(parsed.createdSlab.slabId);
@@ -270,6 +323,26 @@ export function getWebQueueProtectedEntityIds(
         transactions.add(parsed.editTxn.id);
         for (const cr of parsed.updatedCuttingRecords) cuttingRecords.add(cr.id);
         for (const sl of parsed.updatedSlabs) finishedSlabs.add(sl.slabId);
+        if (parsed.createdAccounts) {
+          for (const acc of parsed.createdAccounts) accounts.add(acc.id);
+        }
+      } else if (parsed.kind === "DISPATCH_CUTTING") {
+        cuttingRecords.add(parsed.cuttingRecord.id);
+        rawBlocks.add(parsed.updatedRawBlock.blockNumber);
+        transactions.add(parsed.txn.id);
+        if (parsed.createdAccounts) {
+          for (const acc of parsed.createdAccounts) accounts.add(acc.id);
+        }
+      } else if (parsed.kind === "MULTI_CUTTING_COMPLETION") {
+        cuttingRecords.add(parsed.updatedRecord.id);
+        rawBlocks.add(parsed.updatedRawBlock.blockNumber);
+        for (const sl of parsed.createdSlabs) finishedSlabs.add(sl.slabId);
+        if (parsed.updatedExistingSlabs) {
+          for (const sl of parsed.updatedExistingSlabs) finishedSlabs.add(sl.slabId);
+        }
+      } else if (parsed.kind === "SLAB_ADJUSTMENT") {
+        finishedSlabs.add(parsed.updatedSlab.slabId);
+        if (parsed.txn) transactions.add(parsed.txn.id);
         if (parsed.createdAccounts) {
           for (const acc of parsed.createdAccounts) accounts.add(acc.id);
         }
@@ -363,6 +436,7 @@ export function createDefaultWebQueueRunner(params: {
           journalLines: payload.journalLines,
           rawBlock: payload.rawBlock,
           updatedSlab: payload.updatedSlab,
+          updatedSlabs: payload.updatedSlabs,
           createdAccounts: payload.createdAccounts,
         });
       case "TRANSACTION_UPDATE":
@@ -383,6 +457,7 @@ export function createDefaultWebQueueRunner(params: {
           reversalJournalLines: payload.reversalJournalLines,
           updatedRawBlock: payload.updatedRawBlock,
           updatedSlab: payload.updatedSlab,
+          updatedSlabs: payload.updatedSlabs,
         });
       case "CUTTING_COMPLETION":
         return syncCuttingCompletionToFirestore({
@@ -405,6 +480,57 @@ export function createDefaultWebQueueRunner(params: {
           updatedSlabs: payload.updatedSlabs,
           createdAccounts: payload.createdAccounts,
           auditLog: payload.auditLog,
+        });
+      case "DISPATCH_CUTTING":
+        return syncDispatchCuttingToFirestore({
+          firestore,
+          authorization,
+          identity,
+          cuttingRecord: payload.cuttingRecord,
+          updatedRawBlock: payload.updatedRawBlock,
+          txn: payload.txn,
+          journalEntry: payload.journalEntry,
+          journalLines: payload.journalLines,
+          createdAccounts: payload.createdAccounts,
+          auditLog: payload.auditLog,
+        });
+      case "MULTI_CUTTING_COMPLETION":
+        return syncMultiCuttingCompletionToFirestore({
+          firestore,
+          authorization,
+          identity,
+          updatedRecord: payload.updatedRecord,
+          isNewRecord: payload.isNewRecord,
+          updatedRawBlock: payload.updatedRawBlock,
+          createdSlabs: payload.createdSlabs,
+          updatedExistingSlabs: payload.updatedExistingSlabs,
+          journalEntry: payload.journalEntry,
+          journalLines: payload.journalLines,
+          auditLog: payload.auditLog,
+        });
+      case "SLAB_ADJUSTMENT":
+        return syncSlabAdjustmentToFirestore({
+          firestore,
+          authorization,
+          identity,
+          updatedSlab: payload.updatedSlab,
+          txn: payload.txn,
+          journalEntry: payload.journalEntry,
+          journalLines: payload.journalLines,
+          createdAccounts: payload.createdAccounts,
+          auditLog: payload.auditLog,
+        });
+      case "STONE_COLOR_UPSERT":
+        return syncStoneColorToFirestore({
+          firestore,
+          authorization,
+          stoneColor: payload.stoneColor,
+        });
+      case "SLAB_WIDTH_UPSERT":
+        return syncSlabWidthToFirestore({
+          firestore,
+          authorization,
+          slabWidth: payload.slabWidth,
         });
     }
   };

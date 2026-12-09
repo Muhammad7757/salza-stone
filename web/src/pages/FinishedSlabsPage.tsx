@@ -1,16 +1,28 @@
 import { useState } from "react";
+import { Layers, ShoppingBag, SlidersHorizontal } from "lucide-react";
 import { DataStateGuard, ModuleToolbar } from "../components/DataStateGuard";
+import {
+  AdjustSlabStockModal,
+  ProduceSlabsModal,
+  SlabSaleModal,
+} from "../components/ErpWorkflowModals";
+import { useErpData } from "../context/ErpDataContext";
 import { formatNumber, formatPkr } from "../services/erpAccounting";
-import type { ErpRouteId } from "../types/erp";
+import type { ErpFinishedSlab, ErpRouteId } from "../types/erp";
 
 interface FinishedSlabsPageProps {
   readonly onNavigate: (route: ErpRouteId) => void;
 }
 
 export function FinishedSlabsPage({ onNavigate }: FinishedSlabsPageProps) {
+  const { slabProductionMode, slabSaleMode } = useErpData();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [colorFilter, setColorFilter] = useState("ALL");
+
+  const [showProduceModal, setShowProduceModal] = useState(false);
+  const [sellingSlab, setSellingSlab] = useState<ErpFinishedSlab | "ANY" | null>(null);
+  const [adjustingSlab, setAdjustingSlab] = useState<ErpFinishedSlab | null>(null);
 
   return (
     <DataStateGuard route="finished_slabs" moduleLabel="Finished Slabs" onNavigate={onNavigate}>
@@ -50,6 +62,43 @@ export function FinishedSlabsPage({ onNavigate }: FinishedSlabsPageProps) {
               subtitle={`${filtered.length} lots · ${totalPieces} pcs · ${formatNumber(totalAvailSqft, 1)} available sqft${showFinancials ? ` · Value ${formatPkr(totalValuation)}` : ""}`}
               showFinancials={showFinancials}
             />
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-gold"
+                data-testid="slabs_produce_btn"
+                onClick={() => setShowProduceModal(true)}
+              >
+                <Layers size={14} />
+                + Produce Slabs ({slabProductionMode === "AGGREGATE" ? "Aggregate" : "Dimension"})
+              </button>
+              {showFinancials && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  data-testid="slabs_sell_btn"
+                  onClick={() => setSellingSlab("ANY")}
+                >
+                  <ShoppingBag size={14} />
+                  Sell Slabs ({slabSaleMode === "AGGREGATE" ? "Aggregate" : "Multi-Lot"})
+                </button>
+              )}
+            </div>
+
+            {showProduceModal && (
+              <ProduceSlabsModal snapshot={snapshot} onClose={() => setShowProduceModal(false)} />
+            )}
+            {sellingSlab && (
+              <SlabSaleModal
+                snapshot={snapshot}
+                initialSlab={sellingSlab === "ANY" ? null : sellingSlab}
+                onClose={() => setSellingSlab(null)}
+              />
+            )}
+            {adjustingSlab && (
+              <AdjustSlabStockModal slab={adjustingSlab} onClose={() => setAdjustingSlab(null)} />
+            )}
 
             <div className="card">
               <div className="filter-bar">
@@ -105,12 +154,13 @@ export function FinishedSlabsPage({ onNavigate }: FinishedSlabsPageProps) {
                       {showFinancials && <th className="text-right">Selling Rate</th>}
                       {showFinancials && <th className="text-right">Stock Value</th>}
                       <th>Status</th>
+                      <th className="text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
                     {filtered.length === 0 ? (
                       <tr>
-                        <td colSpan={showFinancials ? 12 : 9} className="empty-table-cell">
+                        <td colSpan={showFinancials ? 13 : 10} className="empty-table-cell">
                           No finished slab lots match your current filter.
                         </td>
                       </tr>
@@ -123,7 +173,9 @@ export function FinishedSlabsPage({ onNavigate }: FinishedSlabsPageProps) {
                           <td className="mono">{s.blockNumber}</td>
                           <td>{s.stoneColor}</td>
                           <td className="mono">
-                            {formatNumber(s.lengthInches, 0)} × {formatNumber(s.widthInches, 0)}
+                            {s.lengthInches > 0 && s.widthInches > 0
+                              ? `${formatNumber(s.lengthInches, 0)} × ${formatNumber(s.widthInches, 0)}`
+                              : "Aggregate Lot"}
                           </td>
                           <td className="mono text-right">{s.quantityPieces}</td>
                           <td className="mono text-right">{formatNumber(s.totalSqft, 1)}</td>
@@ -160,6 +212,28 @@ export function FinishedSlabsPage({ onNavigate }: FinishedSlabsPageProps) {
                             >
                               {s.status}
                             </span>
+                          </td>
+                          <td className="text-right">
+                            <div style={{ display: "flex", gap: "6px", justifyContent: "flex-end" }}>
+                              {showFinancials && s.availableSqft > 0.01 && s.status !== "SOLD_OUT" && (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary"
+                                  style={{ padding: "4px 8px", fontSize: "11px" }}
+                                  onClick={() => setSellingSlab(s)}
+                                >
+                                  Sell
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{ padding: "4px 8px", fontSize: "11px" }}
+                                onClick={() => setAdjustingSlab(s)}
+                              >
+                                <SlidersHorizontal size={11} /> Adjust
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       ))

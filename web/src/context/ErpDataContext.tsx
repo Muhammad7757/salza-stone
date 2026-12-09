@@ -47,6 +47,22 @@ import {
   type TransactionFieldUpdate,
   type TransactionInput,
 } from "../services/erpTransactionEngine";
+import {
+  applyAdjustSlabInventory,
+  applyDispatchBlockForCutting,
+  applyMultiLotCuttingCompletion,
+  applyUpsertSlabWidth,
+  applyUpsertStoneColor,
+  type DispatchCuttingInput,
+  type MultiLotProductionInput,
+} from "../services/erpProductionEngine";
+import {
+  loadErpModePreferences,
+  saveSlabProductionMode,
+  saveSlabSaleMode,
+  subscribeErpModePreferences,
+  type SlabWorkflowMode,
+} from "../services/erpPreferences";
 import type {
   BalanceSheetReport,
   CuttingCompanySummary,
@@ -76,6 +92,10 @@ interface ErpDataContextValue {
   readonly lastSyncedAt: number | null;
   readonly syncError: string | null;
   readonly isSyncing: boolean;
+  readonly slabProductionMode: SlabWorkflowMode;
+  readonly slabSaleMode: SlabWorkflowMode;
+  readonly setSlabProductionMode: (mode: SlabWorkflowMode) => void;
+  readonly setSlabSaleMode: (mode: SlabWorkflowMode) => void;
   readonly refreshSnapshot: () => Promise<void>;
   readonly retryPendingSync: () => Promise<void>;
   readonly recordTransaction: (input: TransactionInput) => void;
@@ -87,6 +107,19 @@ interface ErpDataContextValue {
     wasteTons: number,
     totalCuttingCost: number
   ) => void;
+  readonly dispatchBlockForCutting: (input: DispatchCuttingInput) => void;
+  readonly completeCuttingMultiLot: (input: MultiLotProductionInput) => void;
+  readonly adjustSlabInventory: (
+    slabId: string,
+    newAvailableSqft: number,
+    reason: string
+  ) => void;
+  readonly upsertStoneColor: (
+    name: string,
+    hexCode: string,
+    description?: string
+  ) => void;
+  readonly upsertSlabWidth: (widthInches: number, isActive?: boolean) => void;
   readonly editRawBlockWeightAndFreight: (
     blockNumber: string,
     newWeightTons: number,
@@ -177,6 +210,21 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [modePrefs, setModePrefs] = useState(() => loadErpModePreferences());
+
+  useEffect(() => {
+    return subscribeErpModePreferences((nextPrefs) => {
+      setModePrefs(nextPrefs);
+    });
+  }, []);
+
+  const setSlabProductionMode = useCallback((mode: SlabWorkflowMode) => {
+    setModePrefs(saveSlabProductionMode(mode));
+  }, []);
+
+  const setSlabSaleMode = useCallback((mode: SlabWorkflowMode) => {
+    setModePrefs(saveSlabSaleMode(mode));
+  }, []);
 
   const snapshotRef = useRef<ErpReadSnapshot | null>(null);
   snapshotRef.current = snapshot;
@@ -720,13 +768,23 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
           ? updated.journalLines.filter((jl) => jl.journalEntryId === newJe.id)
           : [];
         const newBlock =
-          newTxn.type === "PURCHASE" && newTxn.blockNumber
+          newTxn.blockNumber &&
+          (newTxn.type === "PURCHASE" ||
+            (newTxn.type === "SALE" && newTxn.saleCategory === "RAW_BLOCK_SALE"))
             ? updated.rawBlocks.find((b) => b.blockNumber === newTxn.blockNumber) ?? null
             : null;
-        const updatedSlab =
-          newTxn.type === "SALE" && newTxn.slabId
-            ? updated.finishedSlabs.find((s) => s.slabId === newTxn.slabId) ?? null
-            : null;
+        const updatedSlabs =
+          newTxn.type === "SALE" && newTxn.saleCategory !== "RAW_BLOCK_SALE"
+            ? updated.finishedSlabs.filter((s) => {
+                const prevSlab = prev.finishedSlabs.find((ps) => ps.slabId === s.slabId);
+                return (
+                  !prevSlab ||
+                  prevSlab.soldSqft !== s.soldSqft ||
+                  prevSlab.availableSqft !== s.availableSqft
+                );
+              })
+            : [];
+        const updatedSlab = updatedSlabs[0] ?? null;
         const createdAccounts = updated.accounts.filter(
           (acc) => !prev.accounts.some((existingAcc) => existingAcc.id === acc.id)
         );
@@ -742,6 +800,7 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
             journalLines: newLines,
             rawBlock: newBlock,
             updatedSlab,
+            updatedSlabs,
             createdAccounts,
           },
         });
@@ -797,13 +856,23 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
             ? updated.journalLines.filter((jl) => jl.journalEntryId === revJe.id)
             : [];
           const updatedRawBlock =
-            origTxn.type === "PURCHASE" && origTxn.blockNumber
+            origTxn.blockNumber &&
+            (origTxn.type === "PURCHASE" ||
+              (origTxn.type === "SALE" && origTxn.saleCategory === "RAW_BLOCK_SALE"))
               ? updated.rawBlocks.find((b) => b.blockNumber === origTxn.blockNumber) ?? null
               : null;
-          const updatedSlab =
-            origTxn.type === "SALE" && origTxn.slabId
-              ? updated.finishedSlabs.find((s) => s.slabId === origTxn.slabId) ?? null
-              : null;
+          const updatedSlabs =
+            origTxn.type === "SALE" && origTxn.saleCategory !== "RAW_BLOCK_SALE"
+              ? updated.finishedSlabs.filter((s) => {
+                  const prevSlab = prev.finishedSlabs.find((ps) => ps.slabId === s.slabId);
+                  return (
+                    !prevSlab ||
+                    prevSlab.soldSqft !== s.soldSqft ||
+                    prevSlab.availableSqft !== s.availableSqft
+                  );
+                })
+              : [];
+          const updatedSlab = updatedSlabs[0] ?? null;
 
           queueMutationAndAttemptFlush({
             operationType: "TRANSACTION_REVERSAL",
@@ -817,6 +886,7 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
               reversalJournalLines: revLines,
               updatedRawBlock,
               updatedSlab,
+              updatedSlabs,
             },
           });
         }
@@ -925,6 +995,147 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
     [isAuthorized, authorization.role, queueMutationAndAttemptFlush]
   );
 
+  const dispatchBlockForCutting = useCallback(
+    (input: DispatchCuttingInput) => {
+      const prev = snapshotRef.current;
+      if (!prev) return;
+      const res = applyDispatchBlockForCutting(prev, input);
+      if (!res) return;
+
+      snapshotRef.current = res.snapshot;
+      setSnapshot(res.snapshot);
+
+      if (isAuthorized && canViewFinancialData(authorization.role)) {
+        queueMutationAndAttemptFlush({
+          operationType: "DISPATCH_CUTTING",
+          targetCollection: "cutting_records",
+          targetEntityId: res.cuttingRecord.id,
+          payload: {
+            kind: "DISPATCH_CUTTING",
+            cuttingRecord: res.cuttingRecord,
+            updatedRawBlock: res.updatedRawBlock,
+            txn: res.txn,
+            journalEntry: res.journalEntry,
+            journalLines: res.journalLines,
+            createdAccounts: res.createdAccounts,
+            auditLog: res.auditLog,
+          },
+        });
+      }
+    },
+    [isAuthorized, authorization.role, queueMutationAndAttemptFlush]
+  );
+
+  const completeCuttingMultiLot = useCallback(
+    (input: MultiLotProductionInput) => {
+      const prev = snapshotRef.current;
+      if (!prev) return;
+      const res = applyMultiLotCuttingCompletion(prev, input);
+      if (!res) return;
+
+      snapshotRef.current = res.snapshot;
+      setSnapshot(res.snapshot);
+
+      if (isAuthorized && authorization.orgId) {
+        queueMutationAndAttemptFlush({
+          operationType: "MULTI_CUTTING_COMPLETION",
+          targetCollection: "cutting_records",
+          targetEntityId: res.updatedRecord.id,
+          payload: {
+            kind: "MULTI_CUTTING_COMPLETION",
+            updatedRecord: res.updatedRecord,
+            isNewRecord: res.isNewRecord,
+            updatedRawBlock: res.updatedRawBlock,
+            createdSlabs: res.createdSlabs,
+            updatedExistingSlabs: res.updatedExistingSlabs,
+            journalEntry: res.journalEntry,
+            journalLines: res.journalLines,
+            auditLog: res.auditLog,
+          },
+        });
+      }
+    },
+    [isAuthorized, authorization.orgId, queueMutationAndAttemptFlush]
+  );
+
+  const adjustSlabInventory = useCallback(
+    (slabId: string, newAvailableSqft: number, reason: string) => {
+      const prev = snapshotRef.current;
+      if (!prev) return;
+      const res = applyAdjustSlabInventory(prev, slabId, newAvailableSqft, reason);
+      if (!res) return;
+
+      snapshotRef.current = res.snapshot;
+      setSnapshot(res.snapshot);
+
+      if (isAuthorized && authorization.orgId) {
+        queueMutationAndAttemptFlush({
+          operationType: "SLAB_ADJUSTMENT",
+          targetCollection: "finished_slabs",
+          targetEntityId: res.updatedSlab.slabId,
+          payload: {
+            kind: "SLAB_ADJUSTMENT",
+            updatedSlab: res.updatedSlab,
+            txn: res.txn,
+            journalEntry: res.journalEntry,
+            journalLines: res.journalLines,
+            createdAccounts: res.createdAccounts,
+            auditLog: res.auditLog,
+          },
+        });
+      }
+    },
+    [isAuthorized, authorization.orgId, queueMutationAndAttemptFlush]
+  );
+
+  const upsertStoneColor = useCallback(
+    (name: string, hexCode: string, description = "") => {
+      const prev = snapshotRef.current;
+      if (!prev || !name.trim()) return;
+      const res = applyUpsertStoneColor(prev, name, hexCode, description);
+
+      snapshotRef.current = res.snapshot;
+      setSnapshot(res.snapshot);
+
+      if (isAuthorized && canViewFinancialData(authorization.role)) {
+        queueMutationAndAttemptFlush({
+          operationType: "STONE_COLOR_UPSERT",
+          targetCollection: "stone_colors",
+          targetEntityId: res.stoneColor.id,
+          payload: {
+            kind: "STONE_COLOR_UPSERT",
+            stoneColor: res.stoneColor,
+          },
+        });
+      }
+    },
+    [isAuthorized, authorization.role, queueMutationAndAttemptFlush]
+  );
+
+  const upsertSlabWidth = useCallback(
+    (widthInches: number, isActive = true) => {
+      const prev = snapshotRef.current;
+      if (!prev || !Number.isFinite(widthInches) || widthInches <= 0) return;
+      const res = applyUpsertSlabWidth(prev, widthInches, isActive);
+
+      snapshotRef.current = res.snapshot;
+      setSnapshot(res.snapshot);
+
+      if (isAuthorized && canViewFinancialData(authorization.role)) {
+        queueMutationAndAttemptFlush({
+          operationType: "SLAB_WIDTH_UPSERT",
+          targetCollection: "slab_widths",
+          targetEntityId: res.slabWidth.id,
+          payload: {
+            kind: "SLAB_WIDTH_UPSERT",
+            slabWidth: res.slabWidth,
+          },
+        });
+      }
+    },
+    [isAuthorized, authorization.role, queueMutationAndAttemptFlush]
+  );
+
   const value = useMemo<ErpDataContextValue>(
     () => ({
       loadStatus,
@@ -938,12 +1149,21 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
       lastSyncedAt,
       syncError,
       isSyncing,
+      slabProductionMode: modePrefs.slabProductionMode,
+      slabSaleMode: modePrefs.slabSaleMode,
+      setSlabProductionMode,
+      setSlabSaleMode,
       refreshSnapshot: loadSnapshot,
       retryPendingSync,
       recordTransaction,
       updateTransaction,
       reverseTransaction,
       completeCuttingRecord,
+      dispatchBlockForCutting,
+      completeCuttingMultiLot,
+      adjustSlabInventory,
+      upsertStoneColor,
+      upsertSlabWidth,
       editRawBlockWeightAndFreight,
       dashboardSummary,
       trialBalance,
@@ -965,12 +1185,20 @@ export function ErpDataProvider({ children }: { readonly children: ReactNode }) 
       lastSyncedAt,
       syncError,
       isSyncing,
+      modePrefs,
+      setSlabProductionMode,
+      setSlabSaleMode,
       loadSnapshot,
       retryPendingSync,
       recordTransaction,
       updateTransaction,
       reverseTransaction,
       completeCuttingRecord,
+      dispatchBlockForCutting,
+      completeCuttingMultiLot,
+      adjustSlabInventory,
+      upsertStoneColor,
+      upsertSlabWidth,
       editRawBlockWeightAndFreight,
       dashboardSummary,
       trialBalance,
