@@ -96,13 +96,21 @@ fun SalzaMainScreen(viewModel: SalzaViewModel) {
     val cloudMembership by viewModel.cloudMembership.collectAsStateWithLifecycle()
     val inboundSyncState by viewModel.inboundSyncState.collectAsStateWithLifecycle()
     val pendingSyncCount by viewModel.pendingSyncCount.collectAsStateWithLifecycle()
+    val exhaustedFailedSyncCount by viewModel.exhaustedFailedSyncCount.collectAsStateWithLifecycle()
     val conflictSyncCount by viewModel.conflictSyncCount.collectAsStateWithLifecycle()
+    val attentionSyncItems by viewModel.attentionSyncItems.collectAsStateWithLifecycle()
+    val syncDiagnostics by viewModel.syncDiagnostics.collectAsStateWithLifecycle()
+    val isOutboundSyncing by viewModel.isOutboundSyncing.collectAsStateWithLifecycle()
+    val lastOutboundSyncResult by viewModel.lastOutboundSyncResult.collectAsStateWithLifecycle()
+    val outboundSyncStatusMessage by viewModel.outboundSyncStatusMessage.collectAsStateWithLifecycle()
     val migrationDryRunReport by viewModel.migrationDryRunReport.collectAsStateWithLifecycle()
     val migrationDiffManifest by viewModel.migrationDiffManifest.collectAsStateWithLifecycle()
     val migrationCheckpoint by viewModel.migrationCheckpoint.collectAsStateWithLifecycle()
     val migrationExecutionResult by viewModel.migrationExecutionResult.collectAsStateWithLifecycle()
     val isRunningMigration by viewModel.isRunningMigration.collectAsStateWithLifecycle()
     val migrationStatusMessage by viewModel.migrationStatusMessage.collectAsStateWithLifecycle()
+    val finishedSlabProductionMode by viewModel.finishedSlabProductionMode.collectAsStateWithLifecycle()
+    val finishedSlabSaleMode by viewModel.finishedSlabSaleMode.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val credentialManager = remember(context) { androidx.credentials.CredentialManager.create(context) }
 
@@ -243,6 +251,27 @@ fun SalzaMainScreen(viewModel: SalzaViewModel) {
                     stoneColors = stoneColors,
                     accounts = accounts,
                     slabWidths = slabWidths,
+                    productionMode = finishedSlabProductionMode,
+                    onAggregateProduceSlabs = { blockNum, compDate, pieces, sqft, estRate, wasteT, wasteSq, isPart, nts ->
+                        viewModel.aggregateProduceSlabs(
+                            blockNumber = blockNum,
+                            completionDateString = compDate,
+                            totalPieces = pieces,
+                            producedSqft = sqft,
+                            estimatedSellingRate = estRate,
+                            wasteTons = wasteT,
+                            wasteSqft = wasteSq,
+                            isPartial = isPart,
+                            notes = nts
+                        ) { created ->
+                            val msg = if (created.isNotEmpty()) {
+                                "Added aggregate stock: $pieces pcs (${String.format(java.util.Locale.US, "%.1f", sqft)} sqft) for Block #$blockNum"
+                            } else {
+                                "Unable to produce aggregate slabs for Block #$blockNum"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        }
+                    },
                     onAddBlockClick = { showTransactionDialog = true },
                     onSendBlockForCutting = { blockNum, cutterName, date, weight, rate, blade, labor, loading, transport, paid, cashAcc, notes ->
                         viewModel.sendBlockForCutting(
@@ -380,14 +409,28 @@ fun SalzaMainScreen(viewModel: SalzaViewModel) {
                     transactions = transactions,
                     currentThemeMode = themeMode,
                     onThemeModeSelected = { viewModel.setThemeMode(it) },
+                    finishedSlabProductionMode = finishedSlabProductionMode,
+                    finishedSlabSaleMode = finishedSlabSaleMode,
+                    onFinishedSlabProductionModeSelected = { viewModel.setFinishedSlabProductionMode(it) },
+                    onFinishedSlabSaleModeSelected = { viewModel.setFinishedSlabSaleMode(it) },
                     selectedTab = reportsSelectedTab,
                     onTabSelected = { reportsSelectedTab = it },
                     cloudMembership = cloudMembership,
                     inboundSyncState = inboundSyncState,
                     pendingSyncCount = pendingSyncCount,
+                    exhaustedFailedSyncCount = exhaustedFailedSyncCount,
                     conflictSyncCount = conflictSyncCount,
+                    attentionSyncItems = attentionSyncItems,
+                    syncDiagnostics = syncDiagnostics,
+                    isOutboundSyncing = isOutboundSyncing,
+                    lastOutboundSyncResult = lastOutboundSyncResult,
+                    outboundSyncStatusMessage = outboundSyncStatusMessage,
                     onRefreshCloudSync = { viewModel.triggerCloudSyncRefresh() },
                     onTriggerOutboundSync = { viewModel.triggerManualOutboundSync() },
+                    onRetryAllConflicts = { viewModel.retryAllConflicts(convertInsertToUpdate = true) },
+                    onRetrySingleConflict = { item, forceUpdateOp -> viewModel.retrySingleSyncItem(item, forceUpdateOp) },
+                    onAcceptCloudConflict = { item -> viewModel.acceptCloudForConflictItem(item) },
+                    onAcceptAllCloudConflicts = { viewModel.acceptCloudForAllConflicts() },
                     onSignOutCloud = { viewModel.signOutCloud(credentialManager) },
                     migrationDryRunReport = migrationDryRunReport,
                     migrationDiffManifest = migrationDiffManifest,
@@ -409,6 +452,7 @@ fun SalzaMainScreen(viewModel: SalzaViewModel) {
             rawBlocks = rawBlocks,
             finishedSlabs = finishedSlabs,
             masterStoneColors = stoneColors,
+            saleMode = finishedSlabSaleMode,
             onDismiss = { showTransactionDialog = false },
             onSaveTransaction = { txn, staging ->
                 viewModel.postTransaction(txn, staging)

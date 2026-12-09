@@ -121,7 +121,9 @@ import com.example.data.cloud.CloudMigrationScript
 import com.example.data.cloud.FirestoreInboundSyncManager
 import com.example.data.cloud.GoogleAuthHelper
 import com.example.data.cloud.SalzaSyncWorker
+import com.example.data.cloud.SyncDiagnosticsStore
 import com.example.data.model.AuditLogEntity
+import com.example.data.model.SyncQueueEntity
 import com.example.data.model.TransactionEntity
 import com.example.data.model.UserRole
 import com.example.data.repository.HistoricalReconciliationSummary
@@ -157,14 +159,28 @@ fun ReportsAndAiScreen(
     transactions: List<TransactionEntity> = emptyList(),
     currentThemeMode: AppThemeMode = AppThemeMode.DARK,
     onThemeModeSelected: (AppThemeMode) -> Unit = {},
+    finishedSlabProductionMode: String = "DIMENSION",
+    finishedSlabSaleMode: String = "DIMENSION",
+    onFinishedSlabProductionModeSelected: (String) -> Unit = {},
+    onFinishedSlabSaleModeSelected: (String) -> Unit = {},
     selectedTab: Int? = null,
     onTabSelected: ((Int) -> Unit)? = null,
     cloudMembership: CloudAuthManager.CloudMembershipResult? = null,
     inboundSyncState: FirestoreInboundSyncManager.InboundSyncState = FirestoreInboundSyncManager.InboundSyncState(),
     pendingSyncCount: Int = 0,
+    exhaustedFailedSyncCount: Int = 0,
     conflictSyncCount: Int = 0,
+    attentionSyncItems: List<SyncQueueEntity> = emptyList(),
+    syncDiagnostics: Map<Long, SyncDiagnosticsStore.SyncDiagnosticRecord> = emptyMap(),
+    isOutboundSyncing: Boolean = false,
+    lastOutboundSyncResult: SalzaSyncWorker.OutboundSyncResult? = null,
+    outboundSyncStatusMessage: String? = null,
     onRefreshCloudSync: () -> Unit = {},
     onTriggerOutboundSync: () -> Unit = {},
+    onRetryAllConflicts: () -> Unit = {},
+    onRetrySingleConflict: (SyncQueueEntity, Boolean) -> Unit = { _, _ -> },
+    onAcceptCloudConflict: (SyncQueueEntity) -> Unit = {},
+    onAcceptAllCloudConflicts: () -> Unit = {},
     onSignOutCloud: () -> Unit = {},
     migrationDryRunReport: CloudMigrationDryRunEngine.MigrationDryRunReport? = null,
     migrationDiffManifest: CloudMigrationScript.PreMigrationDiffManifest? = null,
@@ -266,12 +282,26 @@ fun ReportsAndAiScreen(
                 onRunHistoricalReconciliation = onRunHistoricalReconciliation,
                 currentThemeMode = currentThemeMode,
                 onThemeModeSelected = onThemeModeSelected,
+                finishedSlabProductionMode = finishedSlabProductionMode,
+                finishedSlabSaleMode = finishedSlabSaleMode,
+                onFinishedSlabProductionModeSelected = onFinishedSlabProductionModeSelected,
+                onFinishedSlabSaleModeSelected = onFinishedSlabSaleModeSelected,
                 cloudMembership = cloudMembership,
                 inboundSyncState = inboundSyncState,
                 pendingSyncCount = pendingSyncCount,
+                exhaustedFailedSyncCount = exhaustedFailedSyncCount,
                 conflictSyncCount = conflictSyncCount,
+                attentionSyncItems = attentionSyncItems,
+                syncDiagnostics = syncDiagnostics,
+                isOutboundSyncing = isOutboundSyncing,
+                lastOutboundSyncResult = lastOutboundSyncResult,
+                outboundSyncStatusMessage = outboundSyncStatusMessage,
                 onRefreshCloudSync = onRefreshCloudSync,
                 onTriggerOutboundSync = onTriggerOutboundSync,
+                onRetryAllConflicts = onRetryAllConflicts,
+                onRetrySingleConflict = onRetrySingleConflict,
+                onAcceptCloudConflict = onAcceptCloudConflict,
+                onAcceptAllCloudConflicts = onAcceptAllCloudConflicts,
                 onSignOutCloud = onSignOutCloud,
                 migrationDryRunReport = migrationDryRunReport,
                 migrationDiffManifest = migrationDiffManifest,
@@ -1169,12 +1199,26 @@ fun IndustrialQaAndBackupsTab(
     onRunHistoricalReconciliation: suspend () -> HistoricalReconciliationSummary? = { null },
     currentThemeMode: AppThemeMode = AppThemeMode.DARK,
     onThemeModeSelected: (AppThemeMode) -> Unit = {},
+    finishedSlabProductionMode: String = "DIMENSION",
+    finishedSlabSaleMode: String = "DIMENSION",
+    onFinishedSlabProductionModeSelected: (String) -> Unit = {},
+    onFinishedSlabSaleModeSelected: (String) -> Unit = {},
     cloudMembership: CloudAuthManager.CloudMembershipResult? = null,
     inboundSyncState: FirestoreInboundSyncManager.InboundSyncState = FirestoreInboundSyncManager.InboundSyncState(),
     pendingSyncCount: Int = 0,
+    exhaustedFailedSyncCount: Int = 0,
     conflictSyncCount: Int = 0,
+    attentionSyncItems: List<SyncQueueEntity> = emptyList(),
+    syncDiagnostics: Map<Long, SyncDiagnosticsStore.SyncDiagnosticRecord> = emptyMap(),
+    isOutboundSyncing: Boolean = false,
+    lastOutboundSyncResult: SalzaSyncWorker.OutboundSyncResult? = null,
+    outboundSyncStatusMessage: String? = null,
     onRefreshCloudSync: () -> Unit = {},
     onTriggerOutboundSync: () -> Unit = {},
+    onRetryAllConflicts: () -> Unit = {},
+    onRetrySingleConflict: (SyncQueueEntity, Boolean) -> Unit = { _, _ -> },
+    onAcceptCloudConflict: (SyncQueueEntity) -> Unit = {},
+    onAcceptAllCloudConflicts: () -> Unit = {},
     onSignOutCloud: () -> Unit = {},
     migrationDryRunReport: CloudMigrationDryRunEngine.MigrationDryRunReport? = null,
     migrationDiffManifest: CloudMigrationScript.PreMigrationDiffManifest? = null,
@@ -1235,6 +1279,7 @@ fun IndustrialQaAndBackupsTab(
 
     var showClearConfirmationDialog by remember { mutableStateOf(false) }
     var isFinancialDataCleared by remember { mutableStateOf(false) }
+    var showSyncConflictsDialog by remember { mutableStateOf(false) }
 
     // Run integrity audit on initial launch
     LaunchedEffect(Unit) {
@@ -1248,6 +1293,7 @@ fun IndustrialQaAndBackupsTab(
         modifier = Modifier
             .fillMaxSize()
             .testTag("qa_backups_lazy_column"),
+        contentPadding = PaddingValues(bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // 0. Appearance & Theme Settings Card
@@ -1367,6 +1413,120 @@ fun IndustrialQaAndBackupsTab(
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 0.1 ERP Operation Modes Card
+        item {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_erp_modes_card"),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(BorderSubtle))
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "ERP Operation Modes",
+                                color = TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Select Production and Sale calculation modes independently",
+                                color = TextMuted,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text("Finished Slab Production", color = GoldPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = if (finishedSlabProductionMode == "AGGREGATE") {
+                            "Aggregate Mode: Select block, enter total pieces & total produced sqft directly"
+                        } else {
+                            "Dimension Mode: Enter each slab's length & standard width to auto-compute sqft"
+                        },
+                        color = TextSecondary,
+                        fontSize = 11.sp
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("DIMENSION" to "Dimension Mode", "AGGREGATE" to "Aggregate Sqft").forEach { (valKey, title) ->
+                            val isSel = finishedSlabProductionMode == valKey
+                            Button(
+                                onClick = {
+                                    onFinishedSlabProductionModeSelected(valKey)
+                                    Toast.makeText(
+                                        context,
+                                        "Slab Production Mode set to ${if (valKey == "AGGREGATE") "Aggregate Sqft" else "Dimension"}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("prod_mode_$valKey"),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isSel) GoldPrimary else SurfaceElevated,
+                                    contentColor = if (isSel) OnGoldAccent else TextPrimary
+                                ),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(title, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    Text("Finished Slab Sale", color = GoldPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = if (finishedSlabSaleMode == "AGGREGATE") {
+                            "Aggregate Mode: Select finished stock lot, enter total sqft sold & rate/sqft"
+                        } else {
+                            "Existing Mode: Match slab widths & individual lengths from inventory"
+                        },
+                        color = TextSecondary,
+                        fontSize = 11.sp
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("DIMENSION" to "Existing / Dimension", "AGGREGATE" to "Aggregate Sqft").forEach { (valKey, title) ->
+                            val isSel = finishedSlabSaleMode == valKey
+                            Button(
+                                onClick = {
+                                    onFinishedSlabSaleModeSelected(valKey)
+                                    Toast.makeText(
+                                        context,
+                                        "Slab Sale Mode set to ${if (valKey == "AGGREGATE") "Aggregate Sqft" else "Existing Dimension"}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("sale_mode_$valKey"),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isSel) GoldPrimary else SurfaceElevated,
+                                    contentColor = if (isSel) OnGoldAccent else TextPrimary
+                                ),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(title, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -1574,7 +1734,13 @@ fun IndustrialQaAndBackupsTab(
                             if (cloudMembership?.isRootOwner == true) append(" (Root Owner)")
                         }
                         Text(
-                            text = "Account: ${cloudMembership?.email ?: "—"} • Role: $roleLabel • Queue: $pendingSyncCount pending • Write Guard: ${if (SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED) "LIVE" else "OFF"}",
+                            text = buildString {
+                                append("Account: ${cloudMembership?.email ?: "—"} • Role: $roleLabel • Queue: $pendingSyncCount pending")
+                                if (exhaustedFailedSyncCount > 0) {
+                                    append(" • $exhaustedFailedSyncCount stalled")
+                                }
+                                append(" • Write Guard: ${if (SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED) "LIVE" else "OFF"}")
+                            },
                             color = GoldLight,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium
@@ -1582,7 +1748,13 @@ fun IndustrialQaAndBackupsTab(
                     } else {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Offline Queue: $pendingSyncCount pending Room v6 change(s) • Write Guard: ${if (SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED) "LIVE" else "DISABLED"}",
+                            text = buildString {
+                                append("Offline Queue: $pendingSyncCount pending")
+                                if (exhaustedFailedSyncCount > 0) {
+                                    append(" • $exhaustedFailedSyncCount stalled")
+                                }
+                                append(" Room v6 change(s) • Write Guard: ${if (SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED) "LIVE" else "DISABLED"}")
+                            },
                             color = TextMuted,
                             fontSize = 11.sp
                         )
@@ -1599,21 +1771,80 @@ fun IndustrialQaAndBackupsTab(
                             fontSize = 10.sp
                         )
                     }
-                    if (conflictSyncCount > 0 || inboundSyncState.skippedConflictCount > 0) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Conflict Protection Active: $conflictSyncCount outbound conflict(s), ${inboundSyncState.skippedConflictCount} inbound conflict(s) preserved safely in Room.",
-                            color = AmberPending,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+                    val totalAttentionCount = maxOf(attentionSyncItems.size, conflictSyncCount + exhaustedFailedSyncCount)
+                    if (totalAttentionCount > 0 || inboundSyncState.skippedConflictCount > 0 || !inboundSyncState.lastConflictMessage.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(AmberPending.copy(alpha = 0.12f))
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = buildString {
+                                    append("Conflict Protection Active: $conflictSyncCount outbound conflict(s)")
+                                    if (exhaustedFailedSyncCount > 0) {
+                                        append(", $exhaustedFailedSyncCount retry-stalled")
+                                    }
+                                    append(", ${inboundSyncState.skippedConflictCount} inbound guard skip(s) preserved safely in Room.")
+                                },
+                                color = AmberPending,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            inboundSyncState.lastConflictMessage?.takeIf { it.isNotBlank() }?.let { guardNote ->
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = guardNote,
+                                    color = TextSecondary,
+                                    fontSize = 10.sp
+                                )
+                            }
+                        }
+                    }
+                    if (isOutboundSyncing || !outboundSyncStatusMessage.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val res = lastOutboundSyncResult
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(SurfaceDark)
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                                .testTag("outbound_sync_status_message"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (isOutboundSyncing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    color = SkyBlue,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                            }
+                            Text(
+                                text = outboundSyncStatusMessage ?: "Syncing queue...",
+                                color = when {
+                                    isOutboundSyncing -> SkyBlue
+                                    res != null && (res.conflicts > 0 || res.failedPermanent > 0) -> AmberPending
+                                    res != null && res.synced > 0 -> ProfitGreen
+                                    else -> TextSecondary
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
                     if (inboundSyncState.processedCount > 0 ||
-                        inboundSyncState.lastError != null ||
+                        !inboundSyncState.lastError.isNullOrBlank() ||
                         inboundSyncState.status == FirestoreInboundSyncManager.InboundSyncStatus.ERROR ||
                         inboundSyncState.status == FirestoreInboundSyncManager.InboundSyncStatus.BLOCKED_UNAUTHORIZED
                     ) {
                         Spacer(modifier = Modifier.height(4.dp))
+                        val hasTrueError = !inboundSyncState.lastError.isNullOrBlank() ||
+                            inboundSyncState.status == FirestoreInboundSyncManager.InboundSyncStatus.ERROR ||
+                            inboundSyncState.status == FirestoreInboundSyncManager.InboundSyncStatus.BLOCKED_UNAUTHORIZED
                         val statusMsg = when {
                             !inboundSyncState.lastError.isNullOrBlank() -> inboundSyncState.lastError!!
                             inboundSyncState.status == FirestoreInboundSyncManager.InboundSyncStatus.ERROR ->
@@ -1625,14 +1856,7 @@ fun IndustrialQaAndBackupsTab(
                         }
                         Text(
                             text = statusMsg,
-                            color = if (inboundSyncState.lastError != null ||
-                                inboundSyncState.status == FirestoreInboundSyncManager.InboundSyncStatus.ERROR ||
-                                inboundSyncState.status == FirestoreInboundSyncManager.InboundSyncStatus.BLOCKED_UNAUTHORIZED
-                            ) {
-                                LossRed
-                            } else {
-                                ProfitGreen
-                            },
+                            color = if (hasTrueError) LossRed else ProfitGreen,
                             fontSize = 11.sp
                         )
                     }
@@ -1641,14 +1865,14 @@ fun IndustrialQaAndBackupsTab(
                         Text(text = authErrorMsg!!, color = LossRed, fontSize = 11.sp)
                     }
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
                     if (!isAuthorized && membershipStatus == CloudAuthManager.MembershipStatus.UNAUTHENTICATED) {
                         Button(
                             onClick = { launchInteractiveGoogleSignIn() },
                             enabled = !isSigningIn,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("btn_google_sign_in"),
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary)
@@ -1665,88 +1889,182 @@ fun IndustrialQaAndBackupsTab(
                             )
                         }
                     } else if (!isAuthorized) {
-                        Row(
+                        Column(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Button(
-                                onClick = { launchInteractiveGoogleSignIn() },
-                                enabled = !isSigningIn,
-                                modifier = Modifier
-                                    .weight(1.3f)
-                                    .height(48.dp)
-                                    .testTag("btn_switch_google_account"),
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    text = if (isSigningIn) "Switching..." else "Switch Account",
-                                    color = OnGoldAccent,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 11.sp,
-                                    maxLines = 1
-                                )
+                                Button(
+                                    onClick = { launchInteractiveGoogleSignIn() },
+                                    enabled = !isSigningIn,
+                                    modifier = Modifier
+                                        .weight(1.2f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("btn_switch_google_account"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary)
+                                ) {
+                                    Text(
+                                        text = if (isSigningIn) "Switching..." else "Switch Account",
+                                        color = OnGoldAccent,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = onRefreshCloudSync,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("btn_refresh_cloud_sync"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, GoldPrimary.copy(alpha = 0.6f))
+                                ) {
+                                    Text(
+                                        text = "Retry Verify",
+                                        color = GoldPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
-                            OutlinedButton(
-                                onClick = onRefreshCloudSync,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("btn_refresh_cloud_sync"),
-                                shape = RoundedCornerShape(10.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, GoldPrimary.copy(alpha = 0.6f))
-                            ) {
-                                Text("Retry Verify", color = GoldPrimary, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
-                            }
-                            OutlinedButton(
-                                onClick = onSignOutCloud,
-                                modifier = Modifier
-                                    .weight(0.9f)
-                                    .height(48.dp)
-                                    .testTag("btn_cloud_sign_out"),
-                                shape = RoundedCornerShape(10.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, LossRed.copy(alpha = 0.6f))
-                            ) {
-                                Text("Sign Out", color = LossRed, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(
+                                    onClick = onSignOutCloud,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("btn_cloud_sign_out"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, LossRed.copy(alpha = 0.6f))
+                                ) {
+                                    Text("Sign Out", color = LossRed, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+                                }
                             }
                         }
                     } else {
-                        Row(
+                        Column(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            OutlinedButton(
-                                onClick = onRefreshCloudSync,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("btn_refresh_cloud_sync"),
-                                shape = RoundedCornerShape(10.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, GoldPrimary.copy(alpha = 0.6f))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("Verify & Sync", color = GoldPrimary, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
+                                OutlinedButton(
+                                    onClick = onRefreshCloudSync,
+                                    enabled = !isOutboundSyncing,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("btn_refresh_cloud_sync"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, GoldPrimary.copy(alpha = 0.6f))
+                                ) {
+                                    Text(
+                                        text = "Verify & Sync",
+                                        color = GoldPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Button(
+                                    onClick = onTriggerOutboundSync,
+                                    enabled = !isOutboundSyncing,
+                                    modifier = Modifier
+                                        .weight(1.15f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("btn_queue_outbound_sync"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = SkyBlue)
+                                ) {
+                                    if (isOutboundSyncing) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            color = OnGoldAccent,
+                                            strokeWidth = 2.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Syncing...",
+                                            color = OnGoldAccent,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            maxLines = 1
+                                        )
+                                    } else {
+                                        Text(
+                                            text = "Sync Queue ($pendingSyncCount)",
+                                            color = OnGoldAccent,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
-                            OutlinedButton(
-                                onClick = onTriggerOutboundSync,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("btn_queue_outbound_sync"),
-                                shape = RoundedCornerShape(10.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, SkyBlue.copy(alpha = 0.6f))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("Queue ($pendingSyncCount)", color = SkyBlue, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
-                            }
-                            OutlinedButton(
-                                onClick = onSignOutCloud,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("btn_cloud_sign_out"),
-                                shape = RoundedCornerShape(10.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, LossRed.copy(alpha = 0.6f))
-                            ) {
-                                Text("Sign Out", color = LossRed, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
+                                if (totalAttentionCount > 0) {
+                                    OutlinedButton(
+                                        onClick = { showSyncConflictsDialog = true },
+                                        enabled = !isOutboundSyncing,
+                                        modifier = Modifier
+                                            .weight(1.25f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("btn_inspect_sync_conflicts"),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                        border = androidx.compose.foundation.BorderStroke(1.dp, AmberPending.copy(alpha = 0.8f))
+                                    ) {
+                                        Text(
+                                            text = "Resolve Issues ($totalAttentionCount)",
+                                            color = AmberPending,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onSignOutCloud,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("btn_cloud_sign_out"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, LossRed.copy(alpha = 0.6f))
+                                ) {
+                                    Text(
+                                        text = "Sign Out",
+                                        color = LossRed,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1
+                                    )
+                                }
+                                if (totalAttentionCount == 0) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
                             }
                         }
                     }
@@ -2746,6 +3064,262 @@ fun IndustrialQaAndBackupsTab(
                             Text("Confirm & Restore", color = androidx.compose.ui.graphics.Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
+                }
+            }
+        }
+    }
+
+    if (showSyncConflictsDialog) {
+        SyncConflictsInspectorDialog(
+            attentionSyncItems = attentionSyncItems,
+            syncDiagnostics = syncDiagnostics,
+            isOutboundSyncing = isOutboundSyncing,
+            onRetrySingleConflict = onRetrySingleConflict,
+            onAcceptCloudConflict = onAcceptCloudConflict,
+            onRetryAllConflicts = onRetryAllConflicts,
+            onAcceptAllCloudConflicts = onAcceptAllCloudConflicts,
+            onDismiss = { showSyncConflictsDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun SyncConflictsInspectorDialog(
+    attentionSyncItems: List<SyncQueueEntity>,
+    syncDiagnostics: Map<Long, SyncDiagnosticsStore.SyncDiagnosticRecord>,
+    isOutboundSyncing: Boolean,
+    onRetrySingleConflict: (SyncQueueEntity, Boolean) -> Unit,
+    onAcceptCloudConflict: (SyncQueueEntity) -> Unit,
+    onRetryAllConflicts: () -> Unit,
+    onAcceptAllCloudConflicts: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth(0.95f)
+                .testTag("sync_conflicts_inspector_dialog"),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+            border = CardDefaults.outlinedCardBorder().copy(
+                brush = androidx.compose.ui.graphics.SolidColor(AmberPending.copy(alpha = 0.8f))
+            )
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = "Sync Conflicts & Stalled Items (${attentionSyncItems.size})",
+                    color = TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Local unsynced items are preserved safely whenever Cloud already has newer versions or rule-protected fields. Push Local as an update or accept the Cloud version.",
+                    color = TextSecondary,
+                    fontSize = 11.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (attentionSyncItems.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ProfitGreen.copy(alpha = 0.12f))
+                            .padding(14.dp)
+                    ) {
+                        Text(
+                            text = "All queued conflicts and stalled items are cleared.",
+                            color = ProfitGreen,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(attentionSyncItems, key = { it.id }) { item ->
+                            val diag = syncDiagnostics[item.id]
+                            val badgeColor = when (item.status) {
+                                "CONFLICT" -> AmberPending
+                                "FAILED_PERMANENT" -> LossRed
+                                else -> SkyBlue
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(SurfaceCard)
+                                    .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
+                                    .padding(10.dp)
+                                    .testTag("conflict_item_${item.id}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${item.entityType} • ${item.entityId}",
+                                        color = TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(badgeColor.copy(alpha = 0.18f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "${item.status} (${item.operation})",
+                                            color = badgeColor,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = diag?.reason ?: "Requires attention after ${item.retryCount} attempt(s). Choose Push Local or Use Cloud.",
+                                    color = if (item.status == "FAILED_PERMANENT") LossRed else AmberPending,
+                                    fontSize = 11.sp
+                                )
+                                if (!diag?.localSummary.isNullOrBlank()) {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = "Local: ${diag?.localSummary}",
+                                        color = TextSecondary,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                                if (!diag?.remoteSummary.isNullOrBlank()) {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = "Cloud: ${diag?.remoteSummary}",
+                                        color = SkyBlue,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { onAcceptCloudConflict(item) },
+                                        enabled = !isOutboundSyncing,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("btn_use_cloud_${item.id}"),
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        border = androidx.compose.foundation.BorderStroke(1.dp, SkyBlue.copy(alpha = 0.6f))
+                                    ) {
+                                        Text(
+                                            text = "Use Cloud",
+                                            color = SkyBlue,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    Button(
+                                        onClick = { onRetrySingleConflict(item, true) },
+                                        enabled = !isOutboundSyncing,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("btn_push_local_${item.id}"),
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary)
+                                    ) {
+                                        Text(
+                                            text = "Push Local",
+                                            color = OnGoldAccent,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                if (attentionSyncItems.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onAcceptAllCloudConflicts,
+                            enabled = !isOutboundSyncing,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_accept_all_cloud"),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, SkyBlue.copy(alpha = 0.6f))
+                        ) {
+                            Text(
+                                text = "Use Cloud (All)",
+                                color = SkyBlue,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Button(
+                            onClick = onRetryAllConflicts,
+                            enabled = !isOutboundSyncing,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_retry_all_conflicts"),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary)
+                        ) {
+                            Text(
+                                text = "Retry All Updates",
+                                color = OnGoldAccent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_close_conflicts_dialog"),
+                    shape = RoundedCornerShape(10.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, BorderSubtle)
+                ) {
+                    Text("Close", color = TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
             }
         }

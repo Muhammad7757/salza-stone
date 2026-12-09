@@ -182,24 +182,55 @@ export function TransactionsPage({ onNavigate }: TransactionsPageProps) {
                       >
                         <option value="PURCHASE">PURCHASE</option>
                         <option value="SALE">SALE</option>
+                        <option value="RAW_BLOCK_SALE">RAW_BLOCK_SALE</option>
                         <option value="CUSTOMER_PAYMENT">CUSTOMER_PAYMENT (Receipt)</option>
                         <option value="SUPPLIER_PAYMENT">SUPPLIER_PAYMENT (Settlement)</option>
-                        <option value="EXPENSE">EXPENSE</option>
+                        <option value="CASH_EXPENSE">CASH_EXPENSE</option>
+                        <option value="FREIGHT">FREIGHT</option>
+                        <option value="CASH_TRANSFER">CASH_TRANSFER</option>
+                        <option value="OWNER_INVESTMENT">OWNER_INVESTMENT</option>
+                        <option value="OWNER_WITHDRAWAL">OWNER_WITHDRAWAL</option>
+                        <option value="OTHER_INCOME">OTHER_INCOME</option>
                       </select>
                     </div>
 
                     <div>
                       <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>
-                        {formType === "PURCHASE" ? "Stone Supplier Name" : "Party Name"}
+                        {formType === "PURCHASE" || formType === "SUPPLIER_PAYMENT" ? "Supplier / Party Name" : "Customer / Party Name"}
                       </label>
-                      <input
-                        type="text"
-                        className="erp-input"
+                      <select
+                        className="erp-select"
                         value={formParty}
                         onChange={(e) => setFormParty(e.target.value)}
                         style={{ width: "100%" }}
-                        required
-                      />
+                      >
+                        {snapshot.accounts
+                          .filter((a) => a.isActive)
+                          .map((acc) => {
+                            const cleanName = acc.name
+                              .replace("– Supplier Payable", "")
+                              .replace("– Customer Receivable", "")
+                              .replace("– Cutting Payable", "")
+                              .trim();
+                            return (
+                              <option key={acc.id} value={cleanName}>
+                                {cleanName} ({acc.category} · {acc.subCategory})
+                              </option>
+                            );
+                          })}
+                        <option value="Aimal Khan">Aimal Khan (Default Supplier)</option>
+                        <option value="Custom Party">Other / Custom Name...</option>
+                      </select>
+                      {formParty === "Custom Party" && (
+                        <input
+                          type="text"
+                          className="erp-input"
+                          placeholder="Enter custom party name..."
+                          onChange={(e) => setFormParty(e.target.value)}
+                          style={{ width: "100%", marginTop: "6px" }}
+                          required
+                        />
+                      )}
                     </div>
 
                     <div>

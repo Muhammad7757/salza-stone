@@ -9,7 +9,7 @@ interface RawBlocksPageProps {
 }
 
 export function RawBlocksPage({ onNavigate }: RawBlocksPageProps) {
-  const { editRawBlockWeightAndFreight } = useErpData();
+  const { editRawBlockWeightAndFreight, recordTransaction } = useErpData();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [editingBlock, setEditingBlock] = useState<ErpRawBlock | null>(null);
@@ -17,6 +17,23 @@ export function RawBlocksPage({ onNavigate }: RawBlocksPageProps) {
   const [editFreight, setEditFreight] = useState("");
   const [editReason, setEditReason] = useState("");
   const [editError, setEditError] = useState<string | null>(null);
+
+  // Finalize Rate Modal State
+  const [finalizingBlock, setFinalizingBlock] = useState<ErpRawBlock | null>(null);
+  const [finalizeRateInput, setFinalizeRateInput] = useState(12000);
+
+  // Dispatch Cutting Modal State
+  const [dispatchingBlock, setDispatchingBlock] = useState<ErpRawBlock | null>(null);
+  const [cutterNameInput, setCutterNameInput] = useState("Al-Madina Gangsaw");
+  const [cuttingRateInput, setCuttingRateInput] = useState(1500);
+  const [bladeChargesInput, setBladeChargesInput] = useState(10000);
+  const [laborChargesInput, setLaborChargesInput] = useState(5000);
+  const [transportChargesInput, setTransportChargesInput] = useState(8000);
+
+  // Sell Raw Block Modal State
+  const [sellingBlock, setSellingBlock] = useState<ErpRawBlock | null>(null);
+  const [rawSaleAmountInput, setRawSaleAmountInput] = useState(350000);
+  const [buyerNameInput, setBuyerNameInput] = useState("Marble Trader Inc.");
 
   const openEditModal = (block: ErpRawBlock) => {
     setEditingBlock(block);
@@ -48,6 +65,66 @@ export function RawBlocksPage({ onNavigate }: RawBlocksPageProps) {
     setEditingBlock(null);
   };
 
+  const handleFinalizeRateSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!finalizingBlock) return;
+    const rate = Number(finalizeRateInput);
+    if (rate <= 0) return;
+    recordTransaction({
+      type: "PURCHASE",
+      partyName: finalizingBlock.supplierName || "Supplier",
+      description: `Finalized purchase rate for Block #${finalizingBlock.blockNumber} @ Rs. ${rate}/Ton`,
+      amount: finalizingBlock.weightTons * rate,
+      paidAmount: 0,
+      paymentMethod: "Credit",
+      blockNumber: finalizingBlock.blockNumber,
+      weightTons: finalizingBlock.weightTons,
+      ratePerTon: rate,
+      purchaseStatus: "FINALIZED",
+    });
+    setFinalizingBlock(null);
+  };
+
+  const handleDispatchCuttingSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!dispatchingBlock) return;
+    const rate = Number(cuttingRateInput) || 0;
+    const blades = Number(bladeChargesInput) || 0;
+    const labor = Number(laborChargesInput) || 0;
+    const transport = Number(transportChargesInput) || 0;
+    const cuttingCost = dispatchingBlock.weightTons * rate + blades + labor + transport;
+
+    recordTransaction({
+      type: "CUTTING_CHARGES",
+      partyName: cutterNameInput.trim() || "Cutter",
+      description: `Dispatch Block #${dispatchingBlock.blockNumber} for cutting to ${cutterNameInput}`,
+      amount: cuttingCost,
+      paidAmount: 0,
+      paymentMethod: "Credit",
+      blockNumber: dispatchingBlock.blockNumber,
+      weightTons: dispatchingBlock.weightTons,
+      ratePerTon: rate,
+    });
+    setDispatchingBlock(null);
+  };
+
+  const handleSellRawBlockSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sellingBlock) return;
+    const amt = Number(rawSaleAmountInput) || 0;
+    recordTransaction({
+      type: "SALE",
+      partyName: buyerNameInput.trim() || "Buyer",
+      description: `Raw Block Sale for #${sellingBlock.blockNumber}`,
+      amount: amt,
+      paidAmount: amt,
+      paymentMethod: "Cash",
+      blockNumber: sellingBlock.blockNumber,
+      saleCategory: "RAW_BLOCK_SALE",
+    });
+    setSellingBlock(null);
+  };
+
   return (
     <DataStateGuard route="raw_blocks" moduleLabel="Raw Blocks" onNavigate={onNavigate}>
       {({ snapshot, showFinancials }) => {
@@ -76,6 +153,7 @@ export function RawBlocksPage({ onNavigate }: RawBlocksPageProps) {
               showFinancials={showFinancials}
             />
 
+            {/* Edit Weight/Freight Modal */}
             {editingBlock && (
               <div
                 style={{
@@ -102,22 +180,6 @@ export function RawBlocksPage({ onNavigate }: RawBlocksPageProps) {
                     Current: {formatNumber(editingBlock.weightTons)} tons · Freight{" "}
                     {formatPkr(editingBlock.freightCost ?? 0)}
                   </p>
-                  {(editingBlock.cuttingStatus === "PROCESSING" ||
-                    editingBlock.cuttingStatus === "IN_CUTTING") && (
-                    <div
-                      style={{
-                        padding: "8px 10px",
-                        borderRadius: "8px",
-                        backgroundColor: "rgba(245, 158, 11, 0.14)",
-                        color: "var(--amber-pending)",
-                        fontSize: "12px",
-                        marginBottom: "12px",
-                      }}
-                    >
-                      Block is currently in cutting ({editingBlock.cuttingStatus}). Dispatched cutting
-                      weight, cutter payable, Cutting WIP &amp; partial slab costs will recalculate automatically.
-                    </div>
-                  )}
                   <form onSubmit={handleConfirmEdit} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
                     <div>
                       <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>
@@ -138,7 +200,7 @@ export function RawBlocksPage({ onNavigate }: RawBlocksPageProps) {
                     </div>
                     <div>
                       <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>
-                        Freight / Carriage Amount (PKR)
+                        Freight Amount (PKR)
                       </label>
                       <input
                         type="number"
@@ -154,73 +216,218 @@ export function RawBlocksPage({ onNavigate }: RawBlocksPageProps) {
                       />
                     </div>
                     <div>
-                      <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>
-                        Reason for Adjustment
-                      </label>
+                      <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Reason</label>
                       <input
                         type="text"
                         className="erp-input"
                         value={editReason}
                         onChange={(e) => setEditReason(e.target.value)}
-                        placeholder="e.g. Weighbridge slip correction"
+                        placeholder="e.g. Weighbridge correction"
                         style={{ width: "100%" }}
                       />
                     </div>
-
-                    {editError && (
-                      <div style={{ color: "#e74c3c", fontSize: "12px" }}>{editError}</div>
-                    )}
-
-                    {(() => {
-                      const w = Number(editWeight) || 0;
-                      const f = Number(editFreight) || 0;
-                      const isPending = editingBlock.purchaseStatus === "PENDING_RATE";
-                      const newStone = isPending ? 0 : w * (editingBlock.ratePerTon ?? 0);
-                      const newLanded = newStone + f;
-                      const newCostPerTon = w > 0 ? newLanded / w : 0;
-                      return (
-                        <div
-                          style={{
-                            padding: "10px 12px",
-                            borderRadius: "8px",
-                            backgroundColor: "var(--bg-elevated)",
-                            fontSize: "12.5px",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: "4px",
-                          }}
-                        >
-                          <div style={{ display: "flex", justifyContent: "space-between" }}>
-                            <span>{isPending ? "New Stone Purchase (Rate Pending):" : "New Stone Purchase:"}</span>
-                            <strong className="mono">{formatPkr(newStone)}</strong>
-                          </div>
-                          <div style={{ display: "flex", justifyContent: "space-between" }}>
-                            <span>New Total Landed Cost:</span>
-                            <strong className="mono" style={{ color: "var(--gold-primary)" }}>
-                              {formatPkr(newLanded)}
-                            </strong>
-                          </div>
-                          <div style={{ display: "flex", justifyContent: "space-between" }}>
-                            <span>New Cost / Ton:</span>
-                            <strong className="mono">{formatPkr(newCostPerTon)}</strong>
-                          </div>
-                          <div style={{ fontSize: "11px", color: "var(--text-secondary)", marginTop: "4px" }}>
-                            Freight is included in Landed Cost and excluded from stone supplier payable.
-                          </div>
-                        </div>
-                      );
-                    })()}
-
+                    {editError && <div style={{ color: "#e74c3c", fontSize: "12px" }}>{editError}</div>}
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "6px" }}>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => setEditingBlock(null)}
-                      >
+                      <button type="button" className="btn" onClick={() => setEditingBlock(null)}>
                         Cancel
                       </button>
                       <button type="submit" className="btn btn-primary">
                         Save &amp; Reconcile
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {/* Finalize Rate Modal */}
+            {finalizingBlock && (
+              <div
+                style={{
+                  position: "fixed",
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  backgroundColor: "rgba(0,0,0,0.65)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  zIndex: 1000,
+                }}
+              >
+                <div
+                  className="card"
+                  style={{ width: "440px", maxWidth: "90%", backgroundColor: "var(--bg-card)", padding: "24px" }}
+                >
+                  <h3 style={{ marginTop: 0, marginBottom: "8px" }}>Finalize Rate · Block #{finalizingBlock.blockNumber}</h3>
+                  <p style={{ fontSize: "12.5px", color: "var(--text-secondary)" }}>
+                    Weight: {formatNumber(finalizingBlock.weightTons)} tons · Freight recorded: {formatPkr(finalizingBlock.freightCost ?? 0)}
+                  </p>
+                  <form onSubmit={handleFinalizeRateSubmit} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+                    <div>
+                      <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Per Ton Rate (PKR)</label>
+                      <input
+                        type="number"
+                        className="erp-input"
+                        value={finalizeRateInput}
+                        onChange={(e) => setFinalizeRateInput(Number(e.target.value))}
+                        style={{ width: "100%" }}
+                        required
+                      />
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "10px" }}>
+                      <button type="button" className="btn" onClick={() => setFinalizingBlock(null)}>
+                        Cancel
+                      </button>
+                      <button type="submit" className="btn btn-primary">
+                        Finalize &amp; Post Purchase
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {/* Dispatch Cutting Modal */}
+            {dispatchingBlock && (
+              <div
+                style={{
+                  position: "fixed",
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  backgroundColor: "rgba(0,0,0,0.65)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  zIndex: 1000,
+                }}
+              >
+                <div
+                  className="card"
+                  style={{ width: "460px", maxWidth: "90%", backgroundColor: "var(--bg-card)", padding: "24px" }}
+                >
+                  <h3 style={{ marginTop: 0, marginBottom: "8px" }}>Dispatch to Cutting · Block #{dispatchingBlock.blockNumber}</h3>
+                  <form onSubmit={handleDispatchCuttingSubmit} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+                    <div>
+                      <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Cutting Company / Cutter</label>
+                      <input
+                        type="text"
+                        className="erp-input"
+                        value={cutterNameInput}
+                        onChange={(e) => setCutterNameInput(e.target.value)}
+                        style={{ width: "100%" }}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Cutting Rate per Ton (PKR)</label>
+                      <input
+                        type="number"
+                        className="erp-input"
+                        value={cuttingRateInput}
+                        onChange={(e) => setCuttingRateInput(Number(e.target.value))}
+                        style={{ width: "100%" }}
+                        required
+                      />
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
+                      <div>
+                        <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Blade Charges</label>
+                        <input
+                          type="number"
+                          className="erp-input"
+                          value={bladeChargesInput}
+                          onChange={(e) => setBladeChargesInput(Number(e.target.value))}
+                          style={{ width: "100%" }}
+                        />
+                      </div>
+                      <div>
+                        <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Labor Charges</label>
+                        <input
+                          type="number"
+                          className="erp-input"
+                          value={laborChargesInput}
+                          onChange={(e) => setLaborChargesInput(Number(e.target.value))}
+                          style={{ width: "100%" }}
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Transport / Other Charges</label>
+                      <input
+                        type="number"
+                        className="erp-input"
+                        value={transportChargesInput}
+                        onChange={(e) => setTransportChargesInput(Number(e.target.value))}
+                        style={{ width: "100%" }}
+                      />
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "10px" }}>
+                      <button type="button" className="btn" onClick={() => setDispatchingBlock(null)}>
+                        Cancel
+                      </button>
+                      <button type="submit" className="btn btn-primary">
+                        Dispatch Block to Cutting
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {/* Sell Raw Block Modal */}
+            {sellingBlock && (
+              <div
+                style={{
+                  position: "fixed",
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  backgroundColor: "rgba(0,0,0,0.65)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  zIndex: 1000,
+                }}
+              >
+                <div
+                  className="card"
+                  style={{ width: "440px", maxWidth: "90%", backgroundColor: "var(--bg-card)", padding: "24px" }}
+                >
+                  <h3 style={{ marginTop: 0, marginBottom: "8px" }}>Sell Raw Block #{sellingBlock.blockNumber}</h3>
+                  <form onSubmit={handleSellRawBlockSubmit} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+                    <div>
+                      <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Buyer Name</label>
+                      <input
+                        type="text"
+                        className="erp-input"
+                        value={buyerNameInput}
+                        onChange={(e) => setBuyerNameInput(e.target.value)}
+                        style={{ width: "100%" }}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Sale Amount (PKR)</label>
+                      <input
+                        type="number"
+                        className="erp-input"
+                        value={rawSaleAmountInput}
+                        onChange={(e) => setRawSaleAmountInput(Number(e.target.value))}
+                        style={{ width: "100%" }}
+                        required
+                      />
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "10px" }}>
+                      <button type="button" className="btn" onClick={() => setSellingBlock(null)}>
+                        Cancel
+                      </button>
+                      <button type="submit" className="btn btn-primary">
+                        Confirm Raw Block Sale
                       </button>
                     </div>
                   </form>
@@ -356,20 +563,48 @@ export function RawBlocksPage({ onNavigate }: RawBlocksPageProps) {
                             </td>
                             {showFinancials && (
                               <td className="text-right">
-                                {canEdit ? (
-                                  <button
-                                    type="button"
-                                    className="btn"
-                                    style={{ padding: "4px 8px", fontSize: "11px" }}
-                                    onClick={() => openEditModal(b)}
-                                  >
-                                    Edit Wt/Frt
-                                  </button>
-                                ) : (
-                                  <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>
-                                    Locked
-                                  </span>
-                                )}
+                                <div style={{ display: "flex", gap: "6px", justifyContent: "flex-end" }}>
+                                  {normPs === "PENDING_RATE" && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-gold"
+                                      style={{ padding: "4px 8px", fontSize: "11px" }}
+                                      onClick={() => setFinalizingBlock(b)}
+                                    >
+                                      Finalize Rate
+                                    </button>
+                                  )}
+                                  {normCs === "RAW" && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary"
+                                        style={{ padding: "4px 8px", fontSize: "11px" }}
+                                        onClick={() => setDispatchingBlock(b)}
+                                      >
+                                        Send to Cutting
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn"
+                                        style={{ padding: "4px 8px", fontSize: "11px" }}
+                                        onClick={() => setSellingBlock(b)}
+                                      >
+                                        Sell Raw
+                                      </button>
+                                    </>
+                                  )}
+                                  {canEdit && (
+                                    <button
+                                      type="button"
+                                      className="btn"
+                                      style={{ padding: "4px 8px", fontSize: "11px" }}
+                                      onClick={() => openEditModal(b)}
+                                    >
+                                      Edit Wt/Frt
+                                    </button>
+                                  )}
+                                </div>
                               </td>
                             )}
                           </tr>
@@ -386,4 +621,3 @@ export function RawBlocksPage({ onNavigate }: RawBlocksPageProps) {
     </DataStateGuard>
   );
 }
-

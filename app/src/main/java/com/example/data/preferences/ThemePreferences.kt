@@ -46,6 +46,8 @@ class ThemePreferences(context: Context) {
 
     private object Keys {
         val THEME_MODE = stringPreferencesKey("app_theme_mode")
+        val FINISHED_SLAB_PRODUCTION_MODE = stringPreferencesKey("finished_slab_production_mode")
+        val FINISHED_SLAB_SALE_MODE = stringPreferencesKey("finished_slab_sale_mode")
     }
 
     val themeModeFlow: Flow<AppThemeMode> = appContext.salzaThemeDataStore.data
@@ -60,9 +62,37 @@ class ThemePreferences(context: Context) {
             AppThemeMode.fromStoredValue(prefs[Keys.THEME_MODE])
         }
 
+    val finishedSlabProductionModeFlow: Flow<String> = appContext.salzaThemeDataStore.data
+        .catch { exception ->
+            if (exception is IOException) emit(emptyPreferences()) else throw exception
+        }
+        .map { prefs ->
+            prefs[Keys.FINISHED_SLAB_PRODUCTION_MODE] ?: "DIMENSION"
+        }
+
+    val finishedSlabSaleModeFlow: Flow<String> = appContext.salzaThemeDataStore.data
+        .catch { exception ->
+            if (exception is IOException) emit(emptyPreferences()) else throw exception
+        }
+        .map { prefs ->
+            prefs[Keys.FINISHED_SLAB_SALE_MODE] ?: "DIMENSION"
+        }
+
     suspend fun setThemeMode(mode: AppThemeMode) {
         appContext.salzaThemeDataStore.edit { prefs ->
             prefs[Keys.THEME_MODE] = mode.name
+        }
+    }
+
+    suspend fun setFinishedSlabProductionMode(mode: String) {
+        appContext.salzaThemeDataStore.edit { prefs ->
+            prefs[Keys.FINISHED_SLAB_PRODUCTION_MODE] = mode
+        }
+    }
+
+    suspend fun setFinishedSlabSaleMode(mode: String) {
+        appContext.salzaThemeDataStore.edit { prefs ->
+            prefs[Keys.FINISHED_SLAB_SALE_MODE] = mode
         }
     }
 }

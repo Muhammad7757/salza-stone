@@ -615,6 +615,47 @@ class SalzaRepository(
         return slabs
     }
 
+    suspend fun aggregateProduceSlabs(
+        blockNumber: String,
+        completionDateString: String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
+        totalPieces: Int,
+        producedSqft: Double,
+        estimatedSellingRate: Double = 0.0,
+        wasteTons: Double = 0.0,
+        wasteSqft: Double = 0.0,
+        isPartial: Boolean = false,
+        notes: String = ""
+    ): List<FinishedSlabEntity> {
+        val newSlabs = db.withTransaction {
+            val before = captureSyncSnapshot()
+            val produced = accountingEngine.aggregateProduceSlabs(
+                blockNumber = blockNumber,
+                completionDateString = completionDateString,
+                totalPieces = totalPieces,
+                producedSqft = producedSqft,
+                estimatedSellingRate = estimatedSellingRate,
+                wasteTons = wasteTons,
+                wasteSqft = wasteSqft,
+                isPartial = isPartial,
+                notes = notes
+            )
+            if (produced.isNotEmpty()) {
+                db.auditDao().insertLog(
+                    AuditLogEntity(
+                        action = "AGGREGATE_SLABS_PRODUCED",
+                        details = "Produced aggregate slabs ($totalPieces pcs, ${String.format(Locale.US, "%.1f", producedSqft)} sqft) from Block $blockNumber"
+                    )
+                )
+                enqueueSyncDiffs(before)
+            }
+            produced
+        }
+        if (newSlabs.isNotEmpty()) {
+            triggerOutboundSync()
+        }
+        return newSlabs
+    }
+
     suspend fun bulkProduceSlabs(
         blockNumber: String,
         completionDateString: String,

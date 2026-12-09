@@ -154,7 +154,19 @@ fun InventoryScreen(
     onRemoveOrphanedBlock: (String) -> Unit = {},
     onFinalizeBlockRate: (blockNumber: String, perTonRate: Double) -> Unit = { _, _ -> },
     onReviseBlockRate: (blockNumber: String, newRate: Double, reason: String) -> Unit = { _, _, _ -> },
-    onEditWeightFreight: (blockNumber: String, newWeight: Double, newFreight: Double, reason: String) -> Unit = { _, _, _, _ -> }
+    onEditWeightFreight: (blockNumber: String, newWeight: Double, newFreight: Double, reason: String) -> Unit = { _, _, _, _ -> },
+    productionMode: String = "DIMENSION",
+    onAggregateProduceSlabs: ((
+        blockNumber: String,
+        completionDate: String,
+        totalPieces: Int,
+        producedSqft: Double,
+        estimatedSellingRate: Double,
+        wasteTons: Double,
+        wasteSqft: Double,
+        isPartial: Boolean,
+        notes: String
+    ) -> Unit)? = null
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
@@ -310,6 +322,7 @@ fun InventoryScreen(
                 rawBlocks = rawBlocks,
                 unpurchasedOrphanedBlocks = unpurchasedOrphanedBlocks,
                 searchQuery = searchQuery,
+                productionMode = productionMode,
                 onSendForCutting = { block -> blockToSendForCutting = block },
                 onCompleteCutting = { block -> blockToCompleteCutting = block },
                 onBulkProduce = { block ->
@@ -326,6 +339,7 @@ fun InventoryScreen(
                 rawBlocks = rawBlocks,
                 slabWidths = slabWidths,
                 searchQuery = searchQuery,
+                productionMode = productionMode,
                 onAdjustInventory = { slab -> slabToAdjust = slab },
                 onOpenBulkProduction = { block ->
                     preselectedBlockForBulk = block
@@ -396,6 +410,7 @@ fun InventoryScreen(
             cuttingRecords = cuttingRecords,
             preselectedBlock = preselectedBlockForBulk,
             slabWidths = slabWidths,
+            productionMode = productionMode,
             onDismiss = {
                 showBulkProductionDialog = false
                 preselectedBlockForBulk = null
@@ -403,6 +418,11 @@ fun InventoryScreen(
             onAddCustomWidth = onAddCustomWidth,
             onConfirmBulkProduction = { blockNum, compDate, slabs, estRate, wasteT, wasteSq, isPart, nts ->
                 onBulkProduceSlabs(blockNum, compDate, slabs, estRate, wasteT, wasteSq, isPart, nts)
+                showBulkProductionDialog = false
+                preselectedBlockForBulk = null
+            },
+            onConfirmAggregateProduction = { blockNum, compDate, pieces, sqft, estRate, wasteT, wasteSq, isPart, nts ->
+                onAggregateProduceSlabs?.invoke(blockNum, compDate, pieces, sqft, estRate, wasteT, wasteSq, isPart, nts)
                 showBulkProductionDialog = false
                 preselectedBlockForBulk = null
             }
@@ -539,6 +559,7 @@ fun RawBlocksEnhancedTab(
     searchQuery: String,
     onSendForCutting: (RawBlockEntity) -> Unit,
     onCompleteCutting: (RawBlockEntity) -> Unit,
+    productionMode: String = "DIMENSION",
     onBulkProduce: (RawBlockEntity) -> Unit = {},
     onInspectOrphanedBlock: (RawBlockEntity) -> Unit = {},
     onFinalizeRate: (RawBlockEntity) -> Unit = {},
@@ -728,6 +749,7 @@ fun RawBlocksEnhancedTab(
             RawBlockEnhancedCard(
                 block = block,
                 isOrphanedUnpurchased = isOrphanedUnpurchased,
+                productionMode = productionMode,
                 onSendForCutting = { onSendForCutting(block) },
                 onCompleteCutting = { onCompleteCutting(block) },
                 onBulkProduce = { onBulkProduce(block) },
@@ -747,6 +769,7 @@ fun RawBlocksEnhancedTab(
 fun RawBlockEnhancedCard(
     block: RawBlockEntity,
     isOrphanedUnpurchased: Boolean = false,
+    productionMode: String = "DIMENSION",
     onSendForCutting: () -> Unit,
     onCompleteCutting: () -> Unit,
     onBulkProduce: () -> Unit = {},
@@ -978,17 +1001,25 @@ fun RawBlockEnhancedCard(
                     ) {
                         Icon(Icons.Default.Layers, contentDescription = null, tint = OnGoldAccent, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Bulk Slabs", color = OnGoldAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+                        Text(
+                            text = if (productionMode == "AGGREGATE") "Aggregate Slabs" else "Bulk Slabs",
+                            color = OnGoldAccent,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            maxLines = 1
+                        )
                     }
-                    OutlinedButton(
-                        onClick = onCompleteCutting,
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                        modifier = Modifier.height(40.dp).testTag("btn_complete_cutting_${block.blockNumber}")
-                    ) {
-                        Icon(Icons.Default.Check, contentDescription = null, tint = ProfitGreen, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Full Details", color = ProfitGreen, fontSize = 11.sp, maxLines = 1)
+                    if (productionMode != "AGGREGATE") {
+                        OutlinedButton(
+                            onClick = onCompleteCutting,
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(40.dp).testTag("btn_complete_cutting_${block.blockNumber}")
+                        ) {
+                            Icon(Icons.Default.Check, contentDescription = null, tint = ProfitGreen, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Full Details", color = ProfitGreen, fontSize = 11.sp, maxLines = 1)
+                        }
                     }
                 }
                 if (isPendingRate) {
@@ -1041,6 +1072,7 @@ fun FinishedSlabsEnhancedTab(
     rawBlocks: List<RawBlockEntity>,
     slabWidths: List<SlabWidthEntity>,
     searchQuery: String,
+    productionMode: String = "DIMENSION",
     onAdjustInventory: (FinishedSlabEntity) -> Unit,
     onOpenBulkProduction: (RawBlockEntity?) -> Unit,
     onOpenWidthsManager: () -> Unit
@@ -1141,7 +1173,7 @@ fun FinishedSlabsEnhancedTab(
                     HorizontalDivider(color = BorderSubtle)
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Action buttons: Bulk Length Entry & Manage Widths
+                    // Action buttons: Bulk Length / Aggregate Production & Manage Widths
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1156,7 +1188,14 @@ fun FinishedSlabsEnhancedTab(
                         ) {
                             Icon(Icons.Default.Layers, contentDescription = null, tint = OnGoldAccent, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("+ Bulk Length Entry", color = OnGoldAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                text = if (productionMode == "AGGREGATE") "+ Aggregate Sqft Entry" else "+ Bulk Length Entry",
+                                color = OnGoldAccent,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
 
                         OutlinedButton(
@@ -1188,14 +1227,26 @@ fun FinishedSlabsEnhancedTab(
                         Icon(Icons.Default.Layers, contentDescription = null, tint = TextMuted, modifier = Modifier.size(36.dp))
                         Spacer(modifier = Modifier.height(8.dp))
                         Text("No Finished Slabs Found", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        Text("Use Bulk Length Entry to record slabs cut from gang saw blocks.", color = TextMuted, fontSize = 12.sp)
+                        Text(
+                            text = if (productionMode == "AGGREGATE") {
+                                "Use Aggregate Sqft Entry to add total pieces & sqft produced from a block."
+                            } else {
+                                "Use Bulk Length Entry to record slabs cut from gang saw blocks."
+                            },
+                            color = TextMuted,
+                            fontSize = 12.sp
+                        )
                         Spacer(modifier = Modifier.height(12.dp))
                         Button(
                             onClick = { onOpenBulkProduction(null) },
                             shape = RoundedCornerShape(8.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary)
                         ) {
-                            Text("Start Bulk Length Entry", color = OnGoldAccent, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = if (productionMode == "AGGREGATE") "Start Aggregate Sqft Entry" else "Start Bulk Length Entry",
+                                color = OnGoldAccent,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     }
                 }
@@ -1304,9 +1355,15 @@ fun FinishedSlabsEnhancedTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Total Slabs", color = TextMuted, fontSize = 10.sp)
+                                val hasAggregateLots = blockSlabs.any { it.widthInches <= 0.0 || it.lengthInches <= 0.0 }
+                                val totalPieces = blockSlabs.sumOf { maxOf(0, it.quantityPieces) }
+                                Text(if (hasAggregateLots) "Slabs / Lots" else "Total Slabs", color = TextMuted, fontSize = 10.sp)
                                 Text(
-                                    text = "${blockSlabs.size} ${if (blockSlabs.size == 1) "Slab" else "Slabs"}",
+                                    text = if (hasAggregateLots) {
+                                        "$totalPieces pcs (${blockSlabs.size} ${if (blockSlabs.size == 1) "lot" else "lots"})"
+                                    } else {
+                                        "${blockSlabs.size} ${if (blockSlabs.size == 1) "Slab" else "Slabs"}"
+                                    },
                                     color = SkyBlue,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
@@ -1386,10 +1443,13 @@ fun FinishedSlabsEnhancedTab(
 
                             Spacer(modifier = Modifier.height(6.dp))
 
-                            // Sub-group slabs by Width
-                            val widthGroups = blockSlabs.groupBy { it.widthInches }.toSortedMap()
+                            // Sub-group slabs by Width (Aggregate lots use width <= 0.0)
+                            val widthGroups = blockSlabs.groupBy {
+                                if (it.widthInches <= 0.0 || it.lengthInches <= 0.0) 0.0 else it.widthInches
+                            }.toSortedMap()
 
                             widthGroups.forEach { (width, slabsForWidth) ->
+                                val isAggregateGroup = width <= 0.0
                                 val widthProduced = slabsForWidth.sumOf { it.totalSqft }
                                 val widthSold = slabsForWidth.sumOf { it.soldSqft }
                                 val widthAvail = slabsForWidth.sumOf { it.availableSqft }
@@ -1414,10 +1474,15 @@ fun FinishedSlabsEnhancedTab(
                                                     .weight(1f)
                                                     .padding(end = 6.dp)
                                             ) {
-                                                Icon(Icons.Default.Straighten, contentDescription = null, tint = GoldLight, modifier = Modifier.size(14.dp))
+                                                Icon(
+                                                    if (isAggregateGroup) Icons.Default.Layers else Icons.Default.Straighten,
+                                                    contentDescription = null,
+                                                    tint = GoldLight,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
                                                 Spacer(modifier = Modifier.width(4.dp))
                                                 Text(
-                                                    text = "Width: $widthLabel",
+                                                    text = if (isAggregateGroup) "Aggregate Stock (Sqft Lots)" else "Width: $widthLabel",
                                                     color = GoldLight,
                                                     fontSize = 13.sp,
                                                     fontWeight = FontWeight.Bold,
@@ -1425,7 +1490,11 @@ fun FinishedSlabsEnhancedTab(
                                                 )
                                                 Spacer(modifier = Modifier.width(6.dp))
                                                 Text(
-                                                    text = "(${slabsForWidth.size} slabs)",
+                                                    text = if (isAggregateGroup) {
+                                                        "(${slabsForWidth.sumOf { it.quantityPieces }} pcs)"
+                                                    } else {
+                                                        "(${slabsForWidth.size} slabs)"
+                                                    },
                                                     color = TextMuted,
                                                     fontSize = 11.sp,
                                                     maxLines = 1,
@@ -1455,7 +1524,7 @@ fun FinishedSlabsEnhancedTab(
 
                                         Spacer(modifier = Modifier.height(8.dp))
 
-                                        // Individual Slabs in FlowRow
+                                        // Individual Slabs or Aggregate Lots in FlowRow
                                         FlowRow(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1463,6 +1532,7 @@ fun FinishedSlabsEnhancedTab(
                                         ) {
                                             slabsForWidth.forEach { slab ->
                                                 val isSoldOut = slab.status == "SOLD_OUT" || slab.availableSqft <= 0
+                                                val isAggregateSlab = slab.widthInches <= 0.0 || slab.lengthInches <= 0.0
                                                 val lenLabel = if (slab.lengthInches == slab.lengthInches.toInt().toDouble()) "${slab.lengthInches.toInt()}\"" else "${slab.lengthInches}\""
 
                                                 Box(
@@ -1483,7 +1553,11 @@ fun FinishedSlabsEnhancedTab(
                                                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                                                         ) {
                                                             Text(
-                                                                text = "L: $lenLabel",
+                                                                text = if (isAggregateSlab) {
+                                                                    "${slab.quantityPieces} pcs • ${String.format(Locale.US, "%.1f", slab.availableSqft)} avail"
+                                                                } else {
+                                                                    "L: $lenLabel"
+                                                                },
                                                                 color = if (isSoldOut) TextMuted else TextPrimary,
                                                                 fontSize = 12.sp,
                                                                 fontWeight = FontWeight.Bold
@@ -2544,6 +2618,7 @@ fun BulkSlabProductionDialog(
     cuttingRecords: List<CuttingRecordEntity>,
     preselectedBlock: RawBlockEntity?,
     slabWidths: List<SlabWidthEntity>,
+    productionMode: String = "DIMENSION",
     onDismiss: () -> Unit,
     onAddCustomWidth: (Double) -> Unit,
     onConfirmBulkProduction: (
@@ -2555,7 +2630,18 @@ fun BulkSlabProductionDialog(
         wasteSqft: Double,
         isPartial: Boolean,
         notes: String
-    ) -> Unit
+    ) -> Unit,
+    onConfirmAggregateProduction: ((
+        blockNumber: String,
+        completionDate: String,
+        totalPieces: Int,
+        producedSqft: Double,
+        estimatedSellingRate: Double,
+        wasteTons: Double,
+        wasteSqft: Double,
+        isPartial: Boolean,
+        notes: String
+    ) -> Unit)? = null
 ) {
     val scrollState = rememberScrollState()
 
@@ -2570,6 +2656,321 @@ fun BulkSlabProductionDialog(
 
     var selectedBlockNumber by remember {
         mutableStateOf(preselectedBlock?.blockNumber ?: eligibleBlocks.firstOrNull()?.blockNumber ?: "")
+    }
+
+    if (productionMode == "AGGREGATE") {
+        val aggBlock = rawBlocks.find { it.blockNumber == selectedBlockNumber }
+        var aggPiecesText by remember { mutableStateOf("") }
+        var aggSqftText by remember { mutableStateOf("") }
+        var completionDateString by remember { mutableStateOf(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())) }
+        var estimatedSellingRateText by remember { mutableStateOf("480") }
+        var wasteTonsText by remember { mutableStateOf("0") }
+        var wasteSqftText by remember { mutableStateOf("0") }
+        var isPartialProduction by remember { mutableStateOf(false) }
+        var notes by remember { mutableStateOf("") }
+        var aggErrorMsg by remember { mutableStateOf<String?>(null) }
+
+        val enteredSqft = aggSqftText.toDoubleOrNull() ?: 0.0
+        val aggTotalBlockCost = (aggBlock?.totalLandedCost ?: 0.0) + (aggBlock?.cuttingCost ?: 0.0)
+        val cumulativeSqftEstimate = (aggBlock?.producedSqft ?: 0.0) + enteredSqft
+        val aggCostPerSqft = if (cumulativeSqftEstimate > 0.0) aggTotalBlockCost / cumulativeSqftEstimate else 0.0
+
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth(0.96f)
+                    .clip(RoundedCornerShape(20.dp))
+                    .testTag("aggregate_production_dialog"),
+                color = SurfaceDark
+            ) {
+                Column(
+                    modifier = Modifier
+                        .padding(18.dp)
+                        .verticalScroll(scrollState)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Aggregate Sqft Slab Production", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            Text("Select block and enter total slabs & total produced sqft directly", color = GoldPrimary, fontSize = 11.sp)
+                        }
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "Close", tint = TextSecondary)
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    val aggBlockItems = eligibleBlocks.map { b ->
+                        DropdownItem(
+                            id = b.blockNumber,
+                            title = "Block #${b.blockNumber} (${b.stoneColor})",
+                            subtitle = "Weight: ${b.weightTons}T • Landed: Rs. ${String.format(Locale.US, "%,.0f", b.totalLandedCost)} • Status: ${b.cuttingStatus}",
+                            badge = "${b.weightTons} Tons",
+                            icon = Icons.Default.GridOn
+                        )
+                    }
+
+                    SmartSearchableDropdown(
+                        label = "Select Raw Block",
+                        selectedValue = selectedBlockNumber,
+                        items = aggBlockItems,
+                        onItemSelected = { item ->
+                            selectedBlockNumber = item.id
+                            aggErrorMsg = null
+                        },
+                        placeholder = if (eligibleBlocks.isEmpty()) "No eligible blocks available" else "Search block being cut...",
+                        leadIcon = Icons.Default.GridOn,
+                        allowQuickCreate = false,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    aggBlock?.let { blk ->
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = CardDefaults.cardColors(containerColor = SurfaceElevated)
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Stone: ${blk.stoneColor} • ${blk.weightTons} Tons", color = TextSecondary, fontSize = 11.sp)
+                                    Text("Landed Cost: Rs. ${String.format(Locale.US, "%,.0f", blk.totalLandedCost)}", color = TextPrimary, fontSize = 11.sp)
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Cutting Charges: Rs. ${String.format(Locale.US, "%,.0f", blk.cuttingCost)}", color = TextSecondary, fontSize = 11.sp)
+                                    Text("Total Cost: Rs. ${String.format(Locale.US, "%,.0f", aggTotalBlockCost)}", color = GoldPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                                if (enteredSqft > 0.0) {
+                                    HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 4.dp))
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("Allocated Cost per Sqft:", color = ProfitGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        Text("Rs. ${String.format(Locale.US, "%.2f", aggCostPerSqft)} / sqft", color = ProfitGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = aggPiecesText,
+                            onValueChange = {
+                                aggPiecesText = it
+                                aggErrorMsg = null
+                            },
+                            label = { Text("Total Slabs (Pieces)") },
+                            placeholder = { Text("e.g. 20") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f).testTag("agg_pieces_input"),
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = GoldPrimary,
+                                unfocusedBorderColor = BorderSubtle,
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary
+                            ),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+
+                        OutlinedTextField(
+                            value = aggSqftText,
+                            onValueChange = {
+                                aggSqftText = it
+                                aggErrorMsg = null
+                            },
+                            label = { Text("Total Produced Sqft") },
+                            placeholder = { Text("e.g. 1200") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f).testTag("agg_sqft_input"),
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = GoldPrimary,
+                                unfocusedBorderColor = BorderSubtle,
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary
+                            ),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = completionDateString,
+                            onValueChange = { completionDateString = it },
+                            label = { Text("Completion Date") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = GoldPrimary,
+                                unfocusedBorderColor = BorderSubtle,
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary
+                            ),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+
+                        OutlinedTextField(
+                            value = estimatedSellingRateText,
+                            onValueChange = { estimatedSellingRateText = it },
+                            label = { Text("Est. Rate / Sqft (Rs.)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f).testTag("agg_rate_input"),
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = GoldPrimary,
+                                unfocusedBorderColor = BorderSubtle,
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary
+                            ),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = wasteTonsText,
+                            onValueChange = { wasteTonsText = it },
+                            label = { Text("Waste (Tons)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = GoldPrimary,
+                                unfocusedBorderColor = BorderSubtle,
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary
+                            ),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+
+                        OutlinedTextField(
+                            value = wasteSqftText,
+                            onValueChange = { wasteSqftText = it },
+                            label = { Text("Waste (Sqft)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = GoldPrimary,
+                                unfocusedBorderColor = BorderSubtle,
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary
+                            ),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Switch(
+                            checked = isPartialProduction,
+                            onCheckedChange = { isPartialProduction = it },
+                            colors = SwitchDefaults.colors(checkedThumbColor = GoldPrimary)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Partial Production (Keep block in cutting for additional slabs)",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedTextField(
+                        value = notes,
+                        onValueChange = { notes = it },
+                        label = { Text("Production Notes (optional)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = GoldPrimary,
+                            unfocusedBorderColor = BorderSubtle,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        ),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+
+                    aggErrorMsg?.let { err ->
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(text = err, color = LossRed, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+
+                    Spacer(modifier = Modifier.height(18.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End)
+                    ) {
+                        OutlinedButton(onClick = onDismiss) {
+                            Text("Cancel")
+                        }
+                        Button(
+                            onClick = {
+                                if (selectedBlockNumber.isBlank()) {
+                                    aggErrorMsg = "Please select a raw block."
+                                    return@Button
+                                }
+                                val pieces = aggPiecesText.toIntOrNull()
+                                val sqft = aggSqftText.toDoubleOrNull()
+                                if (pieces == null || pieces <= 0) {
+                                    aggErrorMsg = "Enter a valid number of slabs (pieces > 0)."
+                                    return@Button
+                                }
+                                if (sqft == null || sqft <= 0.0) {
+                                    aggErrorMsg = "Enter valid total produced square feet (> 0)."
+                                    return@Button
+                                }
+                                val estRate = estimatedSellingRateText.toDoubleOrNull() ?: 0.0
+                                val wasteT = wasteTonsText.toDoubleOrNull() ?: 0.0
+                                val wasteSq = wasteSqftText.toDoubleOrNull() ?: 0.0
+                                onConfirmAggregateProduction?.invoke(
+                                    selectedBlockNumber,
+                                    completionDateString.ifBlank { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) },
+                                    pieces,
+                                    sqft,
+                                    estRate,
+                                    wasteT,
+                                    wasteSq,
+                                    isPartialProduction,
+                                    notes
+                                )
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary),
+                            modifier = Modifier.testTag("agg_confirm_button")
+                        ) {
+                            Text("Add to Finished Stock", color = OnGoldAccent, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+        return
     }
 
     val currentBlock = rawBlocks.find { it.blockNumber == selectedBlockNumber }

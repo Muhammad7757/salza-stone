@@ -18,6 +18,8 @@ import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.Source
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -91,6 +93,7 @@ class FirestoreInboundSyncManager(
         val role: CloudAuthManager.UserRole? = null,
         val isListening: Boolean = false,
         val lastError: String? = null,
+        val lastConflictMessage: String? = null,
         val processedCount: Int = 0,
         val skippedDuplicateCount: Int = 0,
         val skippedConflictCount: Int = 0,
@@ -442,7 +445,12 @@ class FirestoreInboundSyncManager(
                     role = role,
                     isListening = false,
                     activeCollectionCount = 0,
-                    lastError = error
+                    lastError = error,
+                    lastConflictMessage = if (status == InboundSyncStatus.IDLE || status == InboundSyncStatus.BLOCKED_UNAUTHENTICATED) {
+                        null
+                    } else {
+                        it.lastConflictMessage
+                    }
                 )
             }
             Log.i(TAG, "Stopped Firestore inbound snapshot listeners (status=$status)")
@@ -588,7 +596,7 @@ class FirestoreInboundSyncManager(
                     _syncState.update {
                         it.copy(
                             skippedConflictCount = it.skippedConflictCount + 1,
-                            lastError = conflictMsg
+                            lastConflictMessage = conflictMsg
                         )
                     }
                     return false
@@ -642,7 +650,7 @@ class FirestoreInboundSyncManager(
             _syncState.update {
                 it.copy(
                     skippedConflictCount = it.skippedConflictCount + 1,
-                    lastError = conflictMsg
+                    lastConflictMessage = conflictMsg
                 )
             }
             return false
@@ -768,6 +776,35 @@ class FirestoreInboundSyncManager(
         return false
     }
 
+    fun clearConflictStatus() {
+        _syncState.update { it.copy(lastConflictMessage = null) }
+    }
+
+    suspend fun fetchAndApplySingleDocument(
+        collectionName: String,
+        docId: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        val fs = getFirestore() ?: return@withContext false
+        val ref = fs.collection(FirestoreCollections.ORGANIZATIONS)
+            .document(orgId)
+            .collection(collectionName)
+            .document(docId)
+        val snap = runCatching { ref.get(Source.SERVER).await() }.getOrElse {
+            runCatching { ref.get().await() }.getOrNull()
+        } ?: return@withContext false
+        if (!snap.exists()) return@withContext false
+        val data = snap.data ?: return@withContext false
+        val applied = if (collectionName == FirestoreCollections.TRANSACTIONS) {
+            processInboundDocument(snap.id, data)
+        } else {
+            processInboundNonTransactionDocument(collectionName, snap.id, data)
+        }
+        if (db.syncQueueDao().getUnsyncedCountAll() == 0) {
+            clearConflictStatus()
+        }
+        applied
+    }
+
     private fun recordInboundProcessed() {
         _syncState.update {
             it.copy(
@@ -789,7 +826,7 @@ class FirestoreInboundSyncManager(
         _syncState.update {
             it.copy(
                 skippedConflictCount = it.skippedConflictCount + 1,
-                lastError = conflictMsg
+                lastConflictMessage = conflictMsg
             )
         }
         return false

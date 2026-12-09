@@ -1022,3 +1022,113 @@ export function computeAccountClosingBalance(
     ? account.openingBalance + totalDebit - totalCredit
     : account.openingBalance + totalCredit - totalDebit;
 }
+
+export function performIntegrityAudit(
+  accounts: readonly ErpAccount[],
+  transactions: readonly ErpTransaction[],
+  journalEntries: readonly ErpJournalEntry[],
+  journalLines: readonly ErpJournalLine[],
+  rawBlocks: readonly ErpRawBlock[],
+  finishedSlabs: readonly ErpFinishedSlab[]
+): import("../types/erp").IntegrityReport {
+  const activeTxns = transactions.filter((t) => !t.isReversed);
+  const unbalancedEntries: string[] = [];
+  for (const je of journalEntries) {
+    const lines = journalLines.filter((l) => l.journalEntryId === je.id);
+    const dSum = lines.reduce((s, l) => s + l.debit, 0);
+    const cSum = lines.reduce((s, l) => s + l.credit, 0);
+    if (Math.abs(dSum - cSum) > 0.01) {
+      unbalancedEntries.push(je.id);
+    }
+  }
+
+  const blockNumbers = new Set(rawBlocks.map((b) => b.blockNumber.trim().toUpperCase()));
+  const orphanedRawBlocks: string[] = [];
+  for (const slab of finishedSlabs) {
+    if (slab.blockNumber && !blockNumbers.has(slab.blockNumber.trim().toUpperCase())) {
+      orphanedRawBlocks.push(slab.slabId);
+    }
+  }
+
+  const mismatchedSlabStocks: string[] = [];
+  for (const slab of finishedSlabs) {
+    if (Math.abs(slab.availableSqft + slab.soldSqft - slab.totalSqft) > 0.01) {
+      mismatchedSlabStocks.push(slab.slabId);
+    }
+  }
+
+  const bs = computeBalanceSheet(accounts, journalLines, rawBlocks, finishedSlabs);
+  const tb = computeTrialBalance(accounts, journalLines);
+  const tbDebits = tb.reduce((s, r) => s + r.debit, 0);
+  const tbCredits = tb.reduce((s, r) => s + r.credit, 0);
+  const trialBalanceDelta = Math.abs(tbDebits - tbCredits);
+  const isAccountingBalanced = trialBalanceDelta < 0.01 && bs.hasProvisionalValuation === false;
+
+  const summaryText = `Integrity Audit completed: ${activeTxns.length} active transactions, ${journalEntries.length} journal entries (${unbalancedEntries.length} unbalanced), ${rawBlocks.length} raw blocks, ${finishedSlabs.length} slab lots (${mismatchedSlabStocks.length} mismatches). Assets: ${formatPkr(bs.totalAssets)}, Liab+Eq: ${formatPkr(bs.totalLiabilitiesAndEquity)}. Trial balance delta: ${formatPkr(trialBalanceDelta)}.`;
+
+  return {
+    checkedAt: Date.now(),
+    totalTransactions: transactions.length,
+    activeTransactions: activeTxns.length,
+    totalJournalEntries: journalEntries.length,
+    balancedEntries: journalEntries.length - unbalancedEntries.length,
+    unbalancedEntries,
+    orphanedRawBlocks,
+    mismatchedSlabStocks,
+    totalAssets: bs.totalAssets,
+    totalLiabilitiesAndEquity: bs.totalLiabilitiesAndEquity,
+    isAccountingBalanced,
+    trialBalanceDelta,
+    pendingRateBlocksCount: rawBlocks.filter((b) => b.purchaseStatus === "PENDING_RATE").length,
+    summaryText,
+  };
+}
+
+export function processErpAssistantQuery(
+  query: string,
+  snapshot: {
+    readonly accounts: readonly ErpAccount[];
+    readonly transactions: readonly ErpTransaction[];
+    readonly journalLines: readonly ErpJournalLine[];
+    readonly rawBlocks: readonly ErpRawBlock[];
+    readonly finishedSlabs: readonly ErpFinishedSlab[];
+  }
+): string {
+  const q = query.toLowerCase().trim();
+  const summary = computeDashboardSummary(
+    snapshot.accounts,
+    snapshot.transactions,
+    snapshot.journalLines,
+    snapshot.rawBlocks,
+    snapshot.finishedSlabs
+  );
+  const pnl = computeProfitAndLoss(
+    snapshot.accounts,
+    snapshot.journalLines,
+    snapshot.rawBlocks,
+    snapshot.finishedSlabs
+  );
+
+  if (q.includes("cash") || q.includes("liquidity") || q.includes("balance")) {
+    return `Current Cash & Bank Liquidity: ${formatPkr(summary.cashInHand)} (Muhammad Cash: ${formatPkr(summary.muhammadCash)}, Salman Cash: ${formatPkr(summary.salmanCash)}). Total Accounts Receivable: ${formatPkr(summary.totalReceivables)}, Total Payables: ${formatPkr(summary.totalPayables)}.`;
+  }
+  if (q.includes("raw") || q.includes("block") || q.includes("yard")) {
+    const rawActive = snapshot.rawBlocks.filter((b) => b.purchaseStatus !== "REVERSED" && b.cuttingStatus === "RAW");
+    return `Raw Block Inventory: ${rawActive.length} blocks in yard (${formatNumber(summary.rawBlockWeightTons)} tons), valuation ${formatPkr(summary.rawBlockStockValue)}. Pending-rate blocks: ${summary.pendingRateBlocksCount}.`;
+  }
+  if (q.includes("slab") || q.includes("inventory") || q.includes("stock")) {
+    return `Finished Slab Inventory: ${formatNumber(summary.availableSlabsSqft, 1)} available sqft across ${snapshot.finishedSlabs.length} lots, valuation ${formatPkr(summary.finishedSlabStockValue)}.`;
+  }
+  if (q.includes("profit") || q.includes("pnl") || q.includes("revenue") || q.includes("loss")) {
+    return `Profit & Loss Summary: Total Revenue = ${formatPkr(pnl.totalRevenue)}, COGS = ${formatPkr(pnl.costOfGoodsSold)}, Gross Profit = ${formatPkr(pnl.grossProfit)}, Operating Expenses = ${formatPkr(pnl.totalOperatingExpenses)}, Net Profit = ${formatPkr(pnl.netProfit)}.`;
+  }
+  if (q.includes("pending") || q.includes("rate")) {
+    return `There are ${summary.pendingRateBlocksCount} pending-rate block(s) with total recorded freight of ${formatPkr(summary.pendingRateFreightTotal)}. Finalize their purchase rates in the Raw Blocks module to update permanent stone valuation and trading COGS.`;
+  }
+  if (q.includes("audit") || q.includes("integrity")) {
+    const audit = performIntegrityAudit(snapshot.accounts, snapshot.transactions, [], snapshot.journalLines, snapshot.rawBlocks, snapshot.finishedSlabs);
+    return audit.summaryText;
+  }
+  return `SALZA STONE ERP Assistant: I analyzed your query regarding "${query}". Total Sales: ${formatPkr(summary.totalSales)}, Net Profit: ${formatPkr(summary.netProfit)}, Cash Liquidity: ${formatPkr(summary.cashInHand)}, Available Slab Sqft: ${formatNumber(summary.availableSlabsSqft, 1)}. Ask about cash balance, inventory, raw blocks, P&L, or pending rate blocks for specific details!`;
+}
+

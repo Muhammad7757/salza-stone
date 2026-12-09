@@ -51,13 +51,16 @@ import com.example.data.cloud.FirestoreInboundSyncManager
 import com.example.data.cloud.GoogleAuthHelper
 import com.example.data.cloud.SalzaSyncScheduler
 import com.example.data.cloud.SalzaSyncWorker
+import com.example.data.cloud.SyncDiagnosticsStore
 import com.example.data.model.AuditLogEntity
+import com.example.data.model.SyncQueueEntity
 import com.example.data.model.UserRole
 import com.example.data.preferences.AppThemeMode
 import com.example.data.preferences.ThemePreferences
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -85,18 +88,56 @@ class SalzaViewModel(application: Application) : AndroidViewModel(application) {
     private var firebaseAuth: FirebaseAuth? = null
     private var authStateListener: FirebaseAuth.AuthStateListener? = null
 
+    private val diagnosticsStore = SyncDiagnosticsStore.getInstance(application)
+
     private val _cloudMembership = MutableStateFlow<CloudAuthManager.CloudMembershipResult?>(null)
     val cloudMembership: StateFlow<CloudAuthManager.CloudMembershipResult?> = _cloudMembership
 
     val inboundSyncState: StateFlow<FirestoreInboundSyncManager.InboundSyncState> = inboundSyncManager.syncState
 
     val pendingSyncCount: StateFlow<Int> = database.syncQueueDao().observeSyncQueue()
-        .map { list -> list.count { it.status == "PENDING" || it.status == "FAILED" } }
+        .map { list ->
+            list.count {
+                it.status == "PENDING" ||
+                    (it.status == "FAILED" && it.retryCount < SalzaSyncWorker.MAX_RETRY_COUNT)
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val exhaustedFailedSyncCount: StateFlow<Int> = database.syncQueueDao().observeSyncQueue()
+        .map { list ->
+            list.count {
+                it.status == "FAILED_PERMANENT" ||
+                    (it.status == "FAILED" && it.retryCount >= SalzaSyncWorker.MAX_RETRY_COUNT)
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     val conflictSyncCount: StateFlow<Int> = database.syncQueueDao().observeSyncQueue()
         .map { list -> list.count { it.status == "CONFLICT" } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val attentionSyncItems: StateFlow<List<SyncQueueEntity>> = database.syncQueueDao().observeSyncQueue()
+        .map { list ->
+            list.filter {
+                it.status == "CONFLICT" ||
+                    it.status == "FAILED_PERMANENT" ||
+                    (it.status == "FAILED" && it.retryCount >= SalzaSyncWorker.MAX_RETRY_COUNT)
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val syncDiagnostics: StateFlow<Map<Long, SyncDiagnosticsStore.SyncDiagnosticRecord>> =
+        diagnosticsStore.observeAll()
+
+    private val _isOutboundSyncing = MutableStateFlow(false)
+    val isOutboundSyncing: StateFlow<Boolean> = _isOutboundSyncing.asStateFlow()
+
+    private val _lastOutboundSyncResult = MutableStateFlow<SalzaSyncWorker.OutboundSyncResult?>(null)
+    val lastOutboundSyncResult: StateFlow<SalzaSyncWorker.OutboundSyncResult?> = _lastOutboundSyncResult.asStateFlow()
+
+    private val _outboundSyncStatusMessage = MutableStateFlow<String?>(null)
+    val outboundSyncStatusMessage: StateFlow<String?> = _outboundSyncStatusMessage.asStateFlow()
 
     private val _migrationDryRunReport = MutableStateFlow<CloudMigrationDryRunEngine.MigrationDryRunReport?>(null)
     val migrationDryRunReport: StateFlow<CloudMigrationDryRunEngine.MigrationDryRunReport?> = _migrationDryRunReport
@@ -123,6 +164,12 @@ class SalzaViewModel(application: Application) : AndroidViewModel(application) {
 
     val themeMode: StateFlow<AppThemeMode> = themePreferences.themeModeFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppThemeMode.DARK)
+
+    val finishedSlabProductionMode: StateFlow<String> = themePreferences.finishedSlabProductionModeFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "DIMENSION")
+
+    val finishedSlabSaleMode: StateFlow<String> = themePreferences.finishedSlabSaleModeFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "DIMENSION")
 
     val auditLogs: StateFlow<List<AuditLogEntity>> = repository.auditLogs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -268,7 +315,15 @@ class SalzaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun triggerCloudSyncRefresh() {
         viewModelScope.launch(Dispatchers.IO) {
-            refreshCloudAuthAndSync()
+            val listening = refreshCloudAuthAndSync()
+            val membership = _cloudMembership.value
+            if (listening &&
+                membership != null &&
+                cloudAuthManager.isVerifiedAdmin(membership) &&
+                SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED
+            ) {
+                executeForegroundOutboundSync(resetExhaustedRetries = false)
+            }
         }
     }
 
@@ -278,18 +333,175 @@ class SalzaViewModel(application: Application) : AndroidViewModel(application) {
             val membership = cloudAuthManager.verifyCurrentUserMembership()
             _cloudMembership.value = membership
             if (!cloudAuthManager.isVerifiedAdmin(membership)) {
-                _migrationStatusMessage.value =
-                    "Outbound sync requires verified ADMIN membership on database ${CloudAuthManager.DEFAULT_FIRESTORE_DATABASE_ID}."
+                val msg = "Outbound sync requires verified ADMIN membership on database ${CloudAuthManager.DEFAULT_FIRESTORE_DATABASE_ID}."
+                _outboundSyncStatusMessage.value = msg
+                _migrationStatusMessage.value = msg
                 return@launch
             }
-            val enqueued = SalzaSyncScheduler.enqueuePendingSync(getApplication(), replaceExisting = true)
+            executeForegroundOutboundSync(resetExhaustedRetries = true)
+        }
+    }
+
+    private suspend fun executeForegroundOutboundSync(resetExhaustedRetries: Boolean) {
+        if (_isOutboundSyncing.value) return
+        _isOutboundSyncing.value = true
+        _outboundSyncStatusMessage.value = "Synchronizing local queue with Cloud..."
+        try {
+            if (resetExhaustedRetries) {
+                val resetCount = database.syncQueueDao()
+                    .resetExhaustedFailedToPending(SalzaSyncWorker.MAX_RETRY_COUNT)
+                if (resetCount > 0) {
+                    _outboundSyncStatusMessage.value =
+                        "Re-queued $resetCount stalled item(s); syncing queue with Cloud..."
+                }
+            }
+            val result = SalzaSyncWorker.processPendingQueue(
+                context = getApplication(),
+                db = database,
+                authManager = cloudAuthManager,
+                allowEmulatorWrite = false
+            )
+            _lastOutboundSyncResult.value = result
+            val msg = when {
+                result.deferredByAuthOrGuard && !SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED ->
+                    "Production writes are guarded (LIVE_PRODUCTION_WRITES_ENABLED=false)."
+                result.deferredByAuthOrGuard ->
+                    "Outbound sync deferred: verified ADMIN membership required."
+                result.attempted == 0 && result.remainingRetryable == 0 ->
+                    "Queue up to date (0 pending changes)."
+                else -> buildString {
+                    append("Outbound sync: ${result.synced} pushed")
+                    if (result.skippedDuplicate > 0) append(", ${result.skippedDuplicate} matched")
+                    if (result.conflicts > 0) append(", ${result.conflicts} conflict(s)")
+                    if (result.failedRetryable > 0) append(", ${result.failedRetryable} retryable")
+                    if (result.failedPermanent > 0) append(", ${result.failedPermanent} permanent issue(s)")
+                    if (result.remainingRetryable > 0) append(" • ${result.remainingRetryable} remaining")
+                    append(".")
+                }
+            }
+            _outboundSyncStatusMessage.value = msg
+            _migrationStatusMessage.value = msg
+
+            if (result.synced > 0) {
+                refreshAnalytics()
+            }
+            val unsyncedRemaining = database.syncQueueDao().getUnsyncedCountAll()
+            if (unsyncedRemaining == 0) {
+                diagnosticsStore.clearAll()
+                inboundSyncManager.clearConflictStatus()
+            }
+            if (result.remainingRetryable > 0 || result.failedRetryable > 0) {
+                SalzaSyncScheduler.enqueuePendingSync(getApplication(), replaceExisting = true)
+            }
             SalzaSyncScheduler.schedulePeriodicCatchUpSync(getApplication())
-            _migrationStatusMessage.value = if (!SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED) {
-                "Outbound sync queued (WorkManager=$enqueued); production writes remain guarded (LIVE_PRODUCTION_WRITES_ENABLED=false)."
-            } else if (enqueued) {
-                "Outbound sync scheduled via WorkManager."
+        } catch (e: Exception) {
+            Log.e("SalzaSync", "Foreground outbound sync failed", e)
+            _outboundSyncStatusMessage.value = "Sync interrupted: ${e.localizedMessage ?: "Unknown error"}"
+        } finally {
+            _isOutboundSyncing.value = false
+        }
+    }
+
+    fun retryAllConflicts(convertInsertToUpdate: Boolean = true) {
+        if (_isOutboundSyncing.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            databaseReady.await()
+            val dao = database.syncQueueDao()
+            if (convertInsertToUpdate) {
+                dao.resetInsertConflictsToPendingUpdate()
+            }
+            dao.resetAllAttentionItemsToPending()
+            executeForegroundOutboundSync(resetExhaustedRetries = true)
+        }
+    }
+
+    fun retrySingleSyncItem(item: SyncQueueEntity, forceUpdateOp: Boolean = true) {
+        if (_isOutboundSyncing.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            databaseReady.await()
+            val nextOp = if (forceUpdateOp && item.operation.equals("INSERT", ignoreCase = true)) {
+                "UPDATE"
             } else {
-                "Outbound sync queued in Room sync_queue."
+                item.operation
+            }
+            database.syncQueueDao().resetItemToPending(item.id, nextOp)
+            diagnosticsStore.remove(item.id)
+            executeForegroundOutboundSync(resetExhaustedRetries = false)
+        }
+    }
+
+    fun acceptCloudForConflictItem(item: SyncQueueEntity) {
+        if (_isOutboundSyncing.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            databaseReady.await()
+            _isOutboundSyncing.value = true
+            try {
+                val target = SalzaSyncWorker.resolveFirestoreTarget(item)
+                val cleanupTypes = SalzaSyncWorker.resolveEntityTypesForCleanup(item.entityType)
+                val existingIds = database.syncQueueDao()
+                    .getUnsyncedItemsForEntity(cleanupTypes, item.entityId)
+                    .map { it.id }
+                database.syncQueueDao().deleteUnsyncedItemsForEntity(cleanupTypes, item.entityId)
+                diagnosticsStore.removeByIds(existingIds + item.id)
+
+                val applied = if (target != null) {
+                    inboundSyncManager.fetchAndApplySingleDocument(target.first, target.second)
+                } else {
+                    false
+                }
+                if (database.syncQueueDao().getUnsyncedCountAll() == 0) {
+                    inboundSyncManager.clearConflictStatus()
+                }
+                refreshAnalytics()
+                _outboundSyncStatusMessage.value = if (applied) {
+                    "Applied Cloud record for ${item.entityType}/${item.entityId}."
+                } else {
+                    "Cleared local conflict and kept matching Cloud record for ${item.entityType}/${item.entityId}."
+                }
+            } catch (e: Exception) {
+                Log.e("SalzaSync", "Failed to accept Cloud record", e)
+                _outboundSyncStatusMessage.value =
+                    "Unable to apply Cloud record: ${e.localizedMessage ?: "Unknown error"}"
+            } finally {
+                _isOutboundSyncing.value = false
+            }
+        }
+    }
+
+    fun acceptCloudForAllConflicts() {
+        if (_isOutboundSyncing.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            databaseReady.await()
+            _isOutboundSyncing.value = true
+            try {
+                val dao = database.syncQueueDao()
+                val attentionItems = dao.getAttentionRequiredItems(SalzaSyncWorker.MAX_RETRY_COUNT)
+                val processedTargets = linkedSetOf<String>()
+                var resolvedCount = 0
+                for (item in attentionItems) {
+                    val cleanupTypes = SalzaSyncWorker.resolveEntityTypesForCleanup(item.entityType)
+                    val target = SalzaSyncWorker.resolveFirestoreTarget(item)
+                    val dedupKey = "${cleanupTypes.firstOrNull() ?: item.entityType}|${target?.second ?: item.entityId}"
+                    val relatedIds = dao.getUnsyncedItemsForEntity(cleanupTypes, item.entityId).map { it.id }
+                    dao.deleteUnsyncedItemsForEntity(cleanupTypes, item.entityId)
+                    diagnosticsStore.removeByIds(relatedIds + item.id)
+                    if (processedTargets.add(dedupKey) && target != null) {
+                        inboundSyncManager.fetchAndApplySingleDocument(target.first, target.second)
+                    }
+                    resolvedCount++
+                }
+                if (dao.getUnsyncedCountAll() == 0) {
+                    inboundSyncManager.clearConflictStatus()
+                }
+                refreshAnalytics()
+                _outboundSyncStatusMessage.value =
+                    "Resolved $resolvedCount issue(s) using Cloud truth."
+            } catch (e: Exception) {
+                Log.e("SalzaSync", "Failed accepting Cloud truth for all conflicts", e)
+                _outboundSyncStatusMessage.value =
+                    "Batch Cloud resolution failed: ${e.localizedMessage ?: "Unknown error"}"
+            } finally {
+                _isOutboundSyncing.value = false
             }
         }
     }
@@ -714,6 +926,47 @@ class SalzaViewModel(application: Application) : AndroidViewModel(application) {
                 notes = notes
             )
             refreshAnalytics()
+        }
+    }
+
+    fun setFinishedSlabProductionMode(mode: String) {
+        viewModelScope.launch {
+            themePreferences.setFinishedSlabProductionMode(mode)
+        }
+    }
+
+    fun setFinishedSlabSaleMode(mode: String) {
+        viewModelScope.launch {
+            themePreferences.setFinishedSlabSaleMode(mode)
+        }
+    }
+
+    fun aggregateProduceSlabs(
+        blockNumber: String,
+        completionDateString: String = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date()),
+        totalPieces: Int,
+        producedSqft: Double,
+        estimatedSellingRate: Double = 0.0,
+        wasteTons: Double = 0.0,
+        wasteSqft: Double = 0.0,
+        isPartial: Boolean = false,
+        notes: String = "",
+        onComplete: (List<FinishedSlabEntity>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val created = repository.aggregateProduceSlabs(
+                blockNumber = blockNumber,
+                completionDateString = completionDateString,
+                totalPieces = totalPieces,
+                producedSqft = producedSqft,
+                estimatedSellingRate = estimatedSellingRate,
+                wasteTons = wasteTons,
+                wasteSqft = wasteSqft,
+                isPartial = isPartial,
+                notes = notes
+            )
+            refreshAnalytics()
+            onComplete(created)
         }
     }
 

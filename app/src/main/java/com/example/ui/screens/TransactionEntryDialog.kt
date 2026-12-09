@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -133,7 +134,8 @@ fun TransactionEntryDialog(
     onDismiss: () -> Unit,
     onSaveTransaction: (TransactionEntity, TransactionStagingBundle) -> Unit,
     onViewInvoice: ((TransactionEntity) -> Unit)? = null,
-    masterStoneColors: List<StoneColorEntity> = emptyList()
+    masterStoneColors: List<StoneColorEntity> = emptyList(),
+    saleMode: String = "DIMENSION"
 ) {
     val scrollState = rememberScrollState()
 
@@ -330,6 +332,10 @@ fun TransactionEntryDialog(
             val w = weightTonsText.toDoubleOrNull() ?: 0.0
             val r = ratePerTonText.toDoubleOrNull() ?: 0.0
             w * r
+        } else if (saleMode == "AGGREGATE") {
+            val s = sqftText.toDoubleOrNull() ?: 0.0
+            val r = ratePerSqftText.toDoubleOrNull() ?: 0.0
+            s * r
         } else {
             if (totalSlabSaleAmount > 0) totalSlabSaleAmount
             else {
@@ -612,11 +618,201 @@ fun TransactionEntryDialog(
                 )
 
                 // -------------------------------------------------------------
-                // FIELDS FOR OPTION A: SLAB SALE (MULTI-BLOCK BULK LENGTH ENTRY)
+                // FIELDS FOR OPTION A: SLAB SALE (AGGREGATE SQFT vs MULTI-BLOCK DIMENSION)
                 // -------------------------------------------------------------
                 if (selectedType == TransactionType.SALE && selectedSaleCategory == "SLAB_SALE") {
                     Spacer(modifier = Modifier.height(14.dp))
 
+                    if (saleMode == "AGGREGATE") {
+                        Text(
+                            text = "Aggregate Sqft Slab Sale",
+                            color = GoldLight,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Select finished stock lot, enter total sqft sold & rate per sqft",
+                            color = TextMuted,
+                            fontSize = 11.sp
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        val sortedAggLots = remember(availableSlabs) {
+                            availableSlabs.sortedWith(
+                                compareByDescending<FinishedSlabEntity> { it.widthInches <= 0.0 || it.lengthInches <= 0.0 }
+                                    .thenByDescending { it.availableSqft }
+                            )
+                        }
+
+                        val stockDropdownItems = sortedAggLots.map { s ->
+                            val isAggLot = s.widthInches <= 0.0 || s.lengthInches <= 0.0
+                            val sizeDesc = if (isAggLot) {
+                                "${s.quantityPieces} pcs (Aggregate Lot)"
+                            } else {
+                                "${s.widthInches.toInt()}\" × ${s.lengthInches.toInt()}\" (${s.quantityPieces} pc)"
+                            }
+                            DropdownItem(
+                                id = s.slabId,
+                                title = "Block #${s.blockNumber} • ${s.stoneColor} (${s.slabId})",
+                                subtitle = "$sizeDesc • ${String.format(Locale.US, "%.1f", s.availableSqft)} sqft avail • Cost: Rs. ${String.format(Locale.US, "%.0f", s.costPerSqft)}/s",
+                                badge = "${String.format(Locale.US, "%.1f", s.availableSqft)} sqft",
+                                icon = Icons.Default.Layers
+                            )
+                        }
+
+                        SmartSearchableDropdown(
+                            label = "Select Finished Stock Lot",
+                            selectedValue = selectedSlabEntity?.slabId ?: "",
+                            items = stockDropdownItems,
+                            onItemSelected = { item ->
+                                val chosen = sortedAggLots.find { it.slabId == item.id }
+                                selectedSlabEntity = chosen
+                                if (chosen != null) {
+                                    slabId = chosen.slabId
+                                    blockNumber = chosen.blockNumber
+                                    selectedStoneColor = chosen.stoneColor
+                                    if (ratePerSqftText.isBlank()) {
+                                        ratePerSqftText = if (chosen.sellingRatePerSqft > 0) {
+                                            String.format(Locale.US, "%.0f", chosen.sellingRatePerSqft)
+                                        } else {
+                                            "520"
+                                        }
+                                    }
+                                }
+                            },
+                            placeholder = if (sortedAggLots.isEmpty()) "No finished slabs in stock" else "Search finished stock by block or color...",
+                            leadIcon = Icons.Default.Layers,
+                            allowQuickCreate = false,
+                            modifier = Modifier.fillMaxWidth().testTag("agg_sale_stock_dropdown")
+                        )
+
+                        val enteredAggSqft = sqftText.toDoubleOrNull() ?: 0.0
+                        val enteredAggRate = ratePerSqftText.toDoubleOrNull() ?: 0.0
+                        selectedSlabEntity?.let { lot ->
+                            Spacer(modifier = Modifier.height(10.dp))
+                            val estCogs = enteredAggSqft * lot.costPerSqft
+                            val estRevenue = enteredAggSqft * enteredAggRate
+                            val estMargin = estRevenue - estCogs
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = CardDefaults.cardColors(containerColor = SurfaceElevated),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, GoldPrimary.copy(alpha = 0.4f))
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Stock: ${lot.slabId}",
+                                            color = GoldPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = "${lot.quantityPieces} pcs • ${String.format(Locale.US, "%.1f", lot.availableSqft)} sqft Ready",
+                                            color = ProfitGreen,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Block #${lot.blockNumber} (${lot.stoneColor}) • Cost: Rs. ${String.format(Locale.US, "%.1f", lot.costPerSqft)}/sqft",
+                                            color = TextSecondary,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(
+                                            onClick = { sqftText = String.format(Locale.US, "%.2f", lot.availableSqft).trimEnd('0').trimEnd('.') },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                            modifier = Modifier.heightIn(min = 32.dp)
+                                        ) {
+                                            Text("Sell All", color = GoldLight, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                    if (enteredAggSqft > 0.0 && enteredAggSqft <= lot.availableSqft + 0.01) {
+                                        HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 4.dp))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = "Est. COGS: Rs. ${String.format(Locale.US, "%,.0f", estCogs)}",
+                                                color = TextMuted,
+                                                fontSize = 11.sp
+                                            )
+                                            Text(
+                                                text = "Est. Profit: Rs. ${String.format(Locale.US, "%,.0f", estMargin)}",
+                                                color = if (estMargin >= 0) ProfitGreen else LossRed,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = sqftText,
+                                onValueChange = { sqftText = it },
+                                label = { Text("Total Sqft Sold", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                placeholder = { Text("e.g. 350") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f).testTag("agg_sale_sqft_input"),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = GoldPrimary,
+                                    unfocusedBorderColor = BorderSubtle,
+                                    focusedTextColor = TextPrimary,
+                                    unfocusedTextColor = TextPrimary
+                                ),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+
+                            OutlinedTextField(
+                                value = ratePerSqftText,
+                                onValueChange = { ratePerSqftText = it },
+                                label = { Text("Rate / Sqft (Rs.)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                placeholder = { Text("e.g. 520") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f).testTag("agg_sale_rate_input"),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = GoldPrimary,
+                                    unfocusedBorderColor = BorderSubtle,
+                                    focusedTextColor = TextPrimary,
+                                    unfocusedTextColor = TextPrimary
+                                ),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                        }
+
+                        if (selectedSlabEntity != null && enteredAggSqft > (selectedSlabEntity?.availableSqft ?: 0.0) + 0.01) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Entered sqft (${String.format(Locale.US, "%.1f", enteredAggSqft)}) exceeds available stock (${String.format(Locale.US, "%.1f", selectedSlabEntity?.availableSqft ?: 0.0)} sqft).",
+                                color = LossRed,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.testTag("agg_sale_stock_error")
+                            )
+                        }
+                    } else {
                     val blocksWithAvailableSlabs = remember(availableSlabs) {
                         availableSlabs.map { it.blockNumber }.distinct().sorted()
                     }
@@ -930,6 +1126,7 @@ fun TransactionEntryDialog(
                                 }
                             }
                         }
+                    }
                     }
                 }
 
@@ -1711,7 +1908,8 @@ fun TransactionEntryDialog(
                 // Post Button
                 Spacer(modifier = Modifier.height(20.dp))
                 var purchaseFreightErrorMsg by remember(
-                    selectedType, blockNumber, partyName, weightTonsText, ratePerTonText,
+                    selectedType, selectedSaleCategory, saleMode, selectedSlabEntity, sqftText, ratePerSqftText,
+                    blockNumber, partyName, weightTonsText, ratePerTonText,
                     freightAmountText, selectedFreightCashAccountId, selectedPaymentMode
                 ) { mutableStateOf<String?>(null) }
                 purchaseFreightErrorMsg?.let { err ->
@@ -1723,7 +1921,17 @@ fun TransactionEntryDialog(
                         modifier = Modifier.padding(bottom = 8.dp).testTag("purchase_freight_error_text")
                     )
                 }
-                val isFinalizedSaveEnabled = if (selectedType == TransactionType.PURCHASE) hasStoneRateEntered && effectiveTotalAmount > 0.0 else effectiveTotalAmount > 0.0
+                val isAggregateSaleValid = if (selectedType == TransactionType.SALE && selectedSaleCategory == "SLAB_SALE" && saleMode == "AGGREGATE") {
+                    val reqSqft = sqftText.toDoubleOrNull() ?: 0.0
+                    val lot = selectedSlabEntity
+                    lot != null && reqSqft > 0.0 && reqSqft <= lot.availableSqft + 0.01 && effectiveTotalAmount > 0.0
+                } else true
+
+                val isFinalizedSaveEnabled = when {
+                    selectedType == TransactionType.PURCHASE -> hasStoneRateEntered && effectiveTotalAmount > 0.0
+                    selectedType == TransactionType.SALE && selectedSaleCategory == "SLAB_SALE" && saleMode == "AGGREGATE" -> isAggregateSaleValid
+                    else -> effectiveTotalAmount > 0.0
+                }
                 Button(
                     onClick = {
                         if (!isFinalizedSaveEnabled) return@Button
@@ -1734,6 +1942,16 @@ fun TransactionEntryDialog(
                         ) {
                             purchaseFreightErrorMsg = "Please select a Paid From cash or bank account for freight."
                             return@Button
+                        }
+                        if (selectedType == TransactionType.SALE && selectedSaleCategory == "SLAB_SALE" && saleMode == "AGGREGATE") {
+                            if (partyName.isBlank()) {
+                                purchaseFreightErrorMsg = "Please select or enter a customer name."
+                                return@Button
+                            }
+                            if (selectedSlabEntity == null) {
+                                purchaseFreightErrorMsg = "Please select a finished stock lot."
+                                return@Button
+                            }
                         }
 
                         val randomSuffix = (100..999).random()
@@ -1770,8 +1988,10 @@ fun TransactionEntryDialog(
                             if (selectedType == TransactionType.SALE) {
                                 if (selectedSaleCategory == "RAW_BLOCK_SALE") {
                                     "Raw Block Sale: #${blockNumber.trim()} to ${partyName.trim()}"
+                                } else if (saleMode == "AGGREGATE" && selectedSlabEntity != null) {
+                                    "Aggregate Slab Sale: ${String.format(Locale.US, "%.1f", sqftText.toDoubleOrNull() ?: 0.0)} sqft (${selectedSlabEntity?.stoneColor ?: selectedStoneColor}) to ${partyName.trim()}"
                                 } else {
-                                    "Slab Sale: ${selectedStoneColor} to ${partyName.trim()}"
+                                    "Slab Sale: $selectedStoneColor to ${partyName.trim()}"
                                 }
                             } else {
                                 "${selectedType.displayName}: ${partyName.trim()}"
@@ -1803,19 +2023,27 @@ fun TransactionEntryDialog(
                             targetCashAccountId = resolvedTargetCashAccId,
                             stoneColor = selectedStoneColor,
                             blockNumber = if (selectedType == TransactionType.SALE && selectedSaleCategory == "SLAB_SALE") {
-                                slabSaleLines.map { it.blockNumber.trim() }.filter { it.isNotBlank() }.distinct().joinToString(", ").ifBlank { null }
+                                if (saleMode == "AGGREGATE") {
+                                    selectedSlabEntity?.blockNumber ?: blockNumber.trim().ifBlank { null }
+                                } else {
+                                    slabSaleLines.map { it.blockNumber.trim() }.filter { it.isNotBlank() }.distinct().joinToString(", ").ifBlank { null }
+                                }
                             } else {
                                 blockNumber.trim().ifBlank { null }
                             },
                             slabId = if (selectedType == TransactionType.SALE && selectedSaleCategory == "RAW_BLOCK_SALE") null
                             else if (selectedType == TransactionType.SALE && selectedSaleCategory == "SLAB_SALE") {
-                                if (allMatchedSlabIds.isNotEmpty()) allMatchedSlabIds.joinToString(",") else slabId.trim().ifBlank { null }
+                                if (saleMode == "AGGREGATE") {
+                                    selectedSlabEntity?.slabId ?: slabId.trim().ifBlank { null }
+                                } else {
+                                    if (allMatchedSlabIds.isNotEmpty()) allMatchedSlabIds.joinToString(",") else slabId.trim().ifBlank { null }
+                                }
                             } else slabId.trim().ifBlank { null },
                             vehicleNumber = vehicleNumber.trim().ifBlank { null },
                             weightTons = weightTonsText.toDoubleOrNull(),
                             ratePerTon = ratePerTonText.toDoubleOrNull(),
-                            squareFeet = if (selectedType == TransactionType.SALE && selectedSaleCategory == "SLAB_SALE" && totalSlabSaleSqft > 0) totalSlabSaleSqft else sqftText.toDoubleOrNull(),
-                            ratePerSqft = if (selectedType == TransactionType.SALE && selectedSaleCategory == "SLAB_SALE" && totalSlabSaleSqft > 0) (totalSlabSaleAmount / totalSlabSaleSqft) else ratePerSqftText.toDoubleOrNull(),
+                            squareFeet = if (selectedType == TransactionType.SALE && selectedSaleCategory == "SLAB_SALE" && saleMode != "AGGREGATE" && totalSlabSaleSqft > 0) totalSlabSaleSqft else sqftText.toDoubleOrNull(),
+                            ratePerSqft = if (selectedType == TransactionType.SALE && selectedSaleCategory == "SLAB_SALE" && saleMode != "AGGREGATE" && totalSlabSaleSqft > 0) (totalSlabSaleAmount / totalSlabSaleSqft) else ratePerSqftText.toDoubleOrNull(),
                             freightAmount = freightAmountText.toDoubleOrNull(),
                             paidAmount = totalCashPaidNow,
                             notes = notes.trim().ifBlank { null },

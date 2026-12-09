@@ -1370,6 +1370,198 @@ class AccountingEngine(
         return newSlabs
     }
 
+    // AGGREGATE SQFT PRODUCTION MODE
+    suspend fun aggregateProduceSlabs(
+        blockNumber: String,
+        completionDateString: String = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(java.util.Date()),
+        totalPieces: Int,
+        producedSqft: Double,
+        estimatedSellingRate: Double = 0.0,
+        wasteTons: Double = 0.0,
+        wasteSqft: Double = 0.0,
+        isPartial: Boolean = false,
+        notes: String = ""
+    ): List<FinishedSlabEntity> {
+        if (totalPieces <= 0 || producedSqft <= 0.001) return emptyList()
+        val rawBlock = inventoryDao.getRawBlock(blockNumber) ?: return emptyList()
+        if (rawBlock.cuttingStatus == "REVERSED" || rawBlock.purchaseStatus == "REVERSED" || rawBlock.cuttingStatus == "SOLD_RAW") {
+            return emptyList()
+        }
+        val cuttingRecord = inventoryDao.getCuttingRecordByBlock(blockNumber)
+
+        val hasExpensedFreight = hasLinkedFreightExpenseTxn(blockNumber)
+        val existingSlabs = inventoryDao.getSlabsByBlock(blockNumber).filter { it.status != "REVERSED" }
+        val cumulativeProducedSqft = existingSlabs.sumOf { it.totalSqft } + producedSqft
+        val totalCuttingCost = rawBlock.cuttingCost
+        val totalProductionCost = rawBlock.totalLandedCost + totalCuttingCost
+        val capitalizedLandedCost = if (hasExpensedFreight) rawBlock.purchaseCost else rawBlock.totalLandedCost
+        val capitalizedProdCost = capitalizedLandedCost + totalCuttingCost
+        val previouslyCapitalized = if (existingSlabs.isNotEmpty()) {
+            existingSlabs.sumOf { it.totalSqft * it.costPerSqft }
+        } else 0.0
+
+        val calculatedCostPerSqft = if (cumulativeProducedSqft > 0.0) {
+            capitalizedProdCost / cumulativeProducedSqft
+        } else 0.0
+
+        var cogsCostDelta = 0.0
+        if (existingSlabs.isNotEmpty()) {
+            for (oldSlab in existingSlabs) {
+                if (oldSlab.soldSqft > 0.001) {
+                    cogsCostDelta += oldSlab.soldSqft * (calculatedCostPerSqft - oldSlab.costPerSqft)
+                }
+                inventoryDao.updateFinishedSlab(oldSlab.copy(costPerSqft = calculatedCostPerSqft))
+            }
+        }
+
+        val aggIndex = existingSlabs.size + 1
+        val aggSlabId = "$blockNumber-AGG-${String.format(Locale.US, "%03d", aggIndex)}-${java.util.UUID.randomUUID().toString().substring(0, 4).uppercase(Locale.US)}"
+        val sellingRate = if (estimatedSellingRate > 0.0) estimatedSellingRate else calculatedCostPerSqft * 1.4
+        val slab = FinishedSlabEntity(
+            slabId = aggSlabId,
+            blockNumber = blockNumber,
+            stoneColor = rawBlock.stoneColor,
+            dateProduced = System.currentTimeMillis(),
+            totalSqft = producedSqft,
+            soldSqft = 0.0,
+            availableSqft = producedSqft,
+            costPerSqft = calculatedCostPerSqft,
+            sellingRatePerSqft = sellingRate,
+            status = "IN_STOCK",
+            lengthInches = 0.0,
+            widthInches = 0.0,
+            quantityPieces = maxOf(1, totalPieces),
+            notes = notes.ifBlank { "Aggregate Sqft Lot: $totalPieces pcs, ${String.format(Locale.US, "%.1f", producedSqft)} sqft" }
+        )
+
+        inventoryDao.insertFinishedSlab(slab)
+
+        val finalStatus = if (isPartial) "PROCESSING" else "SLICED"
+        inventoryDao.updateRawBlock(
+            rawBlock.copy(
+                cuttingStatus = finalStatus,
+                totalProductionCost = totalProductionCost,
+                producedSqft = cumulativeProducedSqft,
+                costPerSqft = calculatedCostPerSqft
+            )
+        )
+
+        if (cuttingRecord != null) {
+            inventoryDao.updateCuttingRecord(
+                cuttingRecord.copy(
+                    status = if (isPartial) "PARTIAL" else "COMPLETED",
+                    completionDateString = completionDateString,
+                    producedSqft = cumulativeProducedSqft,
+                    wasteTons = wasteTons,
+                    wastageSqft = wasteSqft
+                )
+            )
+        }
+
+        val jeId = "JE-COMPLETION-$blockNumber-${System.currentTimeMillis().toString().takeLast(4)}-${(100..999).random()}"
+        val capitalLines = mutableListOf<JournalLineEntity>()
+        if (existingSlabs.isEmpty()) {
+            if (capitalizedProdCost > 0.001) {
+                capitalLines.add(
+                    JournalLineEntity(
+                        journalEntryId = jeId,
+                        accountId = "acc_inv_finished_slabs",
+                        accountName = "Finished Slab Inventory",
+                        debit = capitalizedProdCost,
+                        credit = 0.0,
+                        description = "Aggregate production: $producedSqft sqft ($totalPieces pcs) from Block $blockNumber @ Rs. ${String.format(Locale.US, "%.1f", calculatedCostPerSqft)}/sqft"
+                    )
+                )
+            }
+            if (capitalizedLandedCost > 0.001) {
+                capitalLines.add(
+                    JournalLineEntity(
+                        journalEntryId = jeId,
+                        accountId = "acc_inv_raw_blocks",
+                        accountName = "Raw Block Inventory",
+                        debit = 0.0,
+                        credit = capitalizedLandedCost,
+                        description = "Raw Block $blockNumber transferred to finished aggregate stock"
+                    )
+                )
+            }
+            if (totalCuttingCost > 0.001) {
+                capitalLines.add(
+                    JournalLineEntity(
+                        journalEntryId = jeId,
+                        accountId = "acc_cogs_cutting",
+                        accountName = "Cutting & Processing Cost",
+                        debit = 0.0,
+                        credit = totalCuttingCost,
+                        description = "Cutting charges capitalized into Finished Slabs ($blockNumber)"
+                    )
+                )
+            }
+        } else {
+            val deltaCost = (capitalizedProdCost - previouslyCapitalized).coerceAtLeast(0.0)
+            if (deltaCost > 0.001) {
+                capitalLines.add(
+                    JournalLineEntity(
+                        journalEntryId = jeId,
+                        accountId = "acc_cogs_cutting",
+                        accountName = "Cutting & Processing Cost",
+                        debit = 0.0,
+                        credit = deltaCost,
+                        description = "Additional cutting charges capitalized into Finished Slabs ($blockNumber)"
+                    )
+                )
+                capitalLines.add(
+                    JournalLineEntity(
+                        journalEntryId = jeId,
+                        accountId = "acc_inv_finished_slabs",
+                        accountName = "Finished Slab Inventory",
+                        debit = deltaCost,
+                        credit = 0.0,
+                        description = "Additional capitalized cost for Block $blockNumber"
+                    )
+                )
+            }
+            if (kotlin.math.abs(cogsCostDelta) > 0.001) {
+                val absDelta = kotlin.math.abs(cogsCostDelta)
+                capitalLines.add(
+                    JournalLineEntity(
+                        journalEntryId = jeId,
+                        accountId = "acc_cogs_stone",
+                        accountName = "Finished Slab Cost of Goods Sold",
+                        debit = if (cogsCostDelta > 0) absDelta else 0.0,
+                        credit = if (cogsCostDelta < 0) absDelta else 0.0,
+                        description = "Reallocate COGS for previously sold slabs after aggregate addition from $blockNumber"
+                    )
+                )
+                capitalLines.add(
+                    JournalLineEntity(
+                        journalEntryId = jeId,
+                        accountId = "acc_inv_finished_slabs",
+                        accountName = "Finished Slab Inventory",
+                        debit = if (cogsCostDelta < 0) absDelta else 0.0,
+                        credit = if (cogsCostDelta > 0) absDelta else 0.0,
+                        description = "Reallocate slab inventory valuation after aggregate addition from $blockNumber"
+                    )
+                )
+            }
+        }
+
+        if (capitalLines.isNotEmpty()) {
+            journalDao.insertJournalEntry(
+                JournalEntryEntity(
+                    id = jeId,
+                    transactionId = "COMPLETION-$blockNumber",
+                    date = System.currentTimeMillis(),
+                    reference = blockNumber,
+                    description = "Aggregate Cutting Completion for $blockNumber: $producedSqft sqft ($totalPieces pcs) produced"
+                )
+            )
+            journalDao.insertJournalLines(capitalLines)
+        }
+
+        return listOf(slab)
+    }
+
     // WORKFLOW 2B: BULK LENGTH ENTRY SLAB PRODUCTION
     suspend fun bulkProduceSlabs(
         blockNumber: String,

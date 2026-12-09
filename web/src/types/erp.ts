@@ -452,7 +452,17 @@ export type WebSyncQueueOperationType =
   | "TRANSACTION_UPDATE"
   | "TRANSACTION_REVERSAL"
   | "CUTTING_COMPLETION"
-  | "RAW_BLOCK_WEIGHT_FREIGHT_EDIT";
+  | "RAW_BLOCK_WEIGHT_FREIGHT_EDIT"
+  | "DISPATCH_CUTTING"
+  | "MULTI_CUTTING_COMPLETION"
+  | "BLOCK_RATE_FINALIZE"
+  | "BLOCK_RATE_REVISION"
+  | "SLAB_ADJUSTMENT"
+  | "STONE_COLOR_UPSERT"
+  | "STONE_COLOR_DELETE"
+  | "SLAB_WIDTH_UPSERT"
+  | "SLAB_WIDTH_DELETE"
+  | "ACCOUNT_UPSERT";
 
 export interface WebQueuedMutation {
   readonly id: string;
@@ -467,5 +477,60 @@ export interface WebQueuedMutation {
   readonly createdAt: number;
   readonly lastError?: string;
 }
+
+export interface SlabSaleAllocationInput {
+  readonly slabId: string;
+  readonly sqft: number;
+  readonly pieces?: number | undefined;
+  readonly ratePerSqft?: number | undefined;
+}
+
+export interface ProducedSlabEntryInput {
+  readonly slabId?: string | undefined;
+  readonly lengthInches: number;
+  readonly widthInches: number;
+  readonly quantityPieces: number;
+  readonly estimatedSellingRate?: number | undefined;
+  readonly notes?: string | undefined;
+}
+
+export interface BulkSlabItemInput {
+  readonly widthInches: number;
+  readonly lengthInches: number;
+  readonly estimatedSellingRate?: number | undefined;
+  readonly notes?: string | undefined;
+}
+
+export interface ReversalActionResult {
+  readonly success: boolean;
+  readonly message: string;
+  readonly blockingIds: readonly string[];
+  readonly snapshot: ErpReadSnapshot;
+}
+
+export interface IntegrityReport {
+  readonly checkedAt: number;
+  readonly totalTransactions: number;
+  readonly activeTransactions: number;
+  readonly totalJournalEntries: number;
+  readonly balancedEntries: number;
+  readonly unbalancedEntries: readonly string[];
+  readonly orphanedRawBlocks: readonly string[];
+  readonly mismatchedSlabStocks: readonly string[];
+  readonly totalAssets: number;
+  readonly totalLiabilitiesAndEquity: number;
+  readonly isAccountingBalanced: boolean;
+  readonly trialBalanceDelta: number;
+  readonly pendingRateBlocksCount: number;
+  readonly summaryText: string;
+}
+
+export interface ErpAssistantMessage {
+  readonly id: string;
+  readonly sender: "user" | "assistant";
+  readonly text: string;
+  readonly timestamp: number;
+}
+
 
 

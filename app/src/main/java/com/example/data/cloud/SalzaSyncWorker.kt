@@ -20,6 +20,9 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Source
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import org.json.JSONObject
 import java.util.Locale
@@ -51,6 +54,9 @@ class SalzaSyncWorker(
         const val MAX_RETRY_COUNT = 5
         const val CONTROLLED_BATCH_SIZE = 20
         private const val MAX_RECHECK_PASSES = 5
+        private const val MAX_CONSECUTIVE_NETWORK_FAILURES = 3
+
+        val syncMutex = Mutex()
 
         private val VALID_TRANSACTION_TYPES = TransactionType.entries.map { it.name }.toSet() + setOf("EXPENSE")
         private val VALID_PURCHASE_STATUSES = setOf(
@@ -135,7 +141,7 @@ class SalzaSyncWorker(
             val supersededIds: List<Long>
         )
 
-        internal fun resolveCanonicalDocId(collectionName: String?, item: SyncQueueEntity): String {
+        fun resolveCanonicalDocId(collectionName: String?, item: SyncQueueEntity): String {
             return when (collectionName) {
                 FirestoreCollections.STONE_COLORS -> {
                     val rawName = item.entityId.removePrefix("color_").trim()
@@ -154,6 +160,12 @@ class SalzaSyncWorker(
                 }
                 else -> CloudMigrationDryRunEngine.sanitizeFirestoreDocId(item.entityId)
             }
+        }
+
+        fun resolveFirestoreTarget(item: SyncQueueEntity): Pair<String, String>? {
+            val collectionName = resolveCollectionName(item.entityType) ?: return null
+            val docId = resolveCanonicalDocId(collectionName, item)
+            return collectionName to docId
         }
 
         private fun isReversalQueueItem(item: SyncQueueEntity): Boolean {
@@ -325,7 +337,7 @@ class SalzaSyncWorker(
             val json = parseJsonOrNull(payloadJson)
             if (roomTxn == null && json == null) return null
 
-            val remoteReversed = remoteSnapshot?.getBoolean("isReversed") ?: false
+            val remoteReversed = remoteSnapshot?.safeBoolean("isReversed") ?: false
             val targetReversed = roomTxn?.isReversed ?: (json?.optBoolean("isReversed", remoteReversed) ?: remoteReversed)
             if (remoteReversed && !targetReversed) {
                 return null
@@ -369,12 +381,46 @@ class SalzaSyncWorker(
             return if (v.isFinite()) v else null
         }
 
+        private fun DocumentSnapshot.safeDouble(field: String): Double? =
+            (get(field) as? Number)?.toDouble()
+
+        private fun DocumentSnapshot.safeLong(field: String): Long? =
+            (get(field) as? Number)?.toLong()
+
+        private fun DocumentSnapshot.safeBoolean(field: String): Boolean? =
+            get(field) as? Boolean
+
+        private fun DocumentSnapshot.safeString(field: String): String? =
+            get(field) as? String
+
+        private fun DocumentSnapshot.safeDateMs(field: String): Long? {
+            return when (val raw = get(field)) {
+                is Number -> raw.toLong().takeIf { it > 0L }
+                is com.google.firebase.Timestamp -> ((raw.seconds * 1000L) + (raw.nanoseconds / 1_000_000L)).takeIf { it > 0L }
+                is java.util.Date -> raw.time.takeIf { it > 0L }
+                is Map<*, *> -> {
+                    val sec = (raw["_seconds"] as? Number ?: raw["seconds"] as? Number)?.toLong()
+                    val nanos = (raw["_nanoseconds"] as? Number ?: raw["nanoseconds"] as? Number)?.toLong() ?: 0L
+                    if (sec != null && sec > 0L) (sec * 1000L) + (nanos / 1_000_000L) else null
+                }
+                else -> null
+            }
+        }
+
         private fun sameDouble(a: Double?, b: Double?): Boolean {
             if (a == null && b == null) return true
             return abs((a ?: 0.0) - (b ?: 0.0)) < 0.001
         }
 
         private fun sameText(a: String?, b: String?): Boolean = (a.orEmpty()) == (b.orEmpty())
+
+        private fun isNetworkOrConnectivityException(e: Exception): Boolean {
+            val ffe = e as? com.google.firebase.firestore.FirebaseFirestoreException ?: return false
+            return ffe.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAVAILABLE ||
+                ffe.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
+                ffe.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.CANCELLED ||
+                ffe.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNKNOWN
+        }
 
         private fun isRetryableFirestoreException(e: Exception): Boolean {
             val ffe = e as? com.google.firebase.firestore.FirebaseFirestoreException ?: return true
@@ -403,28 +449,29 @@ class SalzaSyncWorker(
             firestoreOverride: FirebaseFirestore? = null,
             orgId: String = CloudAuthManager.TARGET_ORG_ID,
             allowEmulatorWrite: Boolean = false
-        ): OutboundSyncResult {
+        ): OutboundSyncResult = syncMutex.withLock {
             val membership = authManager.verifyCurrentUserMembership()
             if (!authManager.isVerifiedAdmin(membership)) {
                 Log.w(TAG, "Outbound sync blocked (ADMIN + named DB required): ${membership.reason}")
-                return OutboundSyncResult(deferredByAuthOrGuard = true)
+                return@withLock OutboundSyncResult(deferredByAuthOrGuard = true)
             }
 
             if (!LIVE_PRODUCTION_WRITES_ENABLED && !allowEmulatorWrite) {
                 Log.w(TAG, "WRITE_GUARD: Outbound worker skipped because production writes are disabled.")
-                return OutboundSyncResult(deferredByAuthOrGuard = true)
+                return@withLock OutboundSyncResult(deferredByAuthOrGuard = true)
             }
 
             val firestore = firestoreOverride ?: run {
                 val dbId = context.getString(com.example.R.string.firestore_database_id).trim()
                 if (dbId.isEmpty() || dbId == "(default)" || dbId != CloudAuthManager.DEFAULT_FIRESTORE_DATABASE_ID) {
                     Log.w(TAG, "Refusing invalid/default Firestore database '$dbId'; named database is required.")
-                    return OutboundSyncResult(deferredByAuthOrGuard = true)
+                    return@withLock OutboundSyncResult(deferredByAuthOrGuard = true)
                 }
                 FirebaseFirestore.getInstance(dbId)
             }
 
             val syncQueueDao = db.syncQueueDao()
+            val diagnosticsStore = SyncDiagnosticsStore.getInstance(context)
 
             var attempted = 0
             var synced = 0
@@ -437,11 +484,27 @@ class SalzaSyncWorker(
             var verifiedReadBacks = 0
             var haltedOnFailure = false
 
+            val failedKeysInRun = mutableSetOf<String>()
+            val failedTxnIdsInRun = mutableSetOf<String>()
+            var consecutiveNetworkFailures = 0
+
             for (pass in 0 until MAX_RECHECK_PASSES) {
                 val retryableItems = syncQueueDao.getRetryableItems(MAX_RETRY_COUNT)
                 if (retryableItems.isEmpty()) break
 
-                val groups = coalesceQueueItems(retryableItems)
+                val groups = coalesceQueueItems(retryableItems).filter { group ->
+                    val col = group.collectionName ?: return@filter true
+                    val groupKey = "$col::${group.canonicalDocId}"
+                    if (groupKey in failedKeysInRun) return@filter false
+                    if (col == FirestoreCollections.TRANSACTIONS && isReversalQueueItem(group.primaryItem)) {
+                        val targetId = optNullableString(parseJsonOrNull(group.primaryItem.payloadJson), "reversalOfTxnId")
+                            ?: group.canonicalDocId.removePrefix("REV-")
+                        if (targetId in failedTxnIdsInRun) return@filter false
+                    }
+                    true
+                }
+                if (groups.isEmpty()) break
+
                 val batches = groups.chunked(CONTROLLED_BATCH_SIZE)
                 Log.d(
                     TAG,
@@ -451,7 +514,8 @@ class SalzaSyncWorker(
                 var passFailedRetryable = 0
 
                 for ((batchIdx, batchGroups) in batches.withIndex()) {
-                    var batchHadFailure = false
+                    var batchHadFatalHalt = false
+                    var batchCompletedCleanly = true
                     for (group in batchGroups) {
                         val item = group.primaryItem
                         attempted++
@@ -459,10 +523,22 @@ class SalzaSyncWorker(
                         if (collectionName == null) {
                             Log.w(TAG, "Unsupported sync entityType=${item.entityType} for ${item.entityId}; marking FAILED_PERMANENT")
                             syncQueueDao.markStatusWithoutRetryIncrement(item.id, "FAILED_PERMANENT")
+                            diagnosticsStore.record(
+                                SyncDiagnosticsStore.SyncDiagnosticRecord(
+                                    queueId = item.id,
+                                    entityType = item.entityType,
+                                    entityId = item.entityId,
+                                    operation = item.operation,
+                                    status = "FAILED_PERMANENT",
+                                    reason = "Unsupported sync entityType '${item.entityType}'."
+                                )
+                            )
                             failedPermanent++
+                            batchCompletedCleanly = false
                             continue
                         }
 
+                        val groupKey = "$collectionName::${group.canonicalDocId}"
                         try {
                             val execution = when (collectionName) {
                                 FirestoreCollections.ACCOUNTS -> syncAccountItem(db, firestore, orgId, item)
@@ -478,11 +554,15 @@ class SalzaSyncWorker(
                                 FirestoreCollections.JOURNAL_ENTRIES -> syncJournalEntryItem(db, firestore, orgId, item)
                                 FirestoreCollections.JOURNAL_LINES -> syncJournalLineItem(firestore, orgId, item)
                                 FirestoreCollections.AUDIT_LOGS -> syncAuditLogItem(firestore, orgId, item, membership)
-                                else -> ItemSyncExecution(ItemSyncOutcome.INVALID_PERMANENT)
+                                else -> ItemSyncExecution(
+                                    ItemSyncOutcome.INVALID_PERMANENT,
+                                    reason = "No sync handler for collection $collectionName."
+                                )
                             }
 
                             when (execution.outcome) {
                                 ItemSyncOutcome.SYNCED -> {
+                                    consecutiveNetworkFailures = 0
                                     val confirmed = if (execution.verifyAfterCommit && execution.docRef != null) {
                                         verifyRemoteDocumentWritten(execution.docRef, execution.expectedVersion)
                                     } else {
@@ -491,74 +571,194 @@ class SalzaSyncWorker(
                                     if (!confirmed) {
                                         Log.e(
                                             TAG,
-                                            "Remote read-back confirmation failed for ${item.entityType}:${item.entityId}; halting batch ${batchIdx + 1} without marking SYNCED."
+                                            "Remote read-back confirmation failed for ${item.entityType}:${item.entityId} in batch ${batchIdx + 1}; keeping retryable without halting unrelated items."
                                         )
                                         syncQueueDao.updateStatus(item.id, "FAILED")
+                                        diagnosticsStore.record(
+                                            SyncDiagnosticsStore.SyncDiagnosticRecord(
+                                                queueId = item.id,
+                                                entityType = item.entityType,
+                                                entityId = item.entityId,
+                                                operation = item.operation,
+                                                status = "FAILED",
+                                                reason = "Cloud read-back confirmation timed out or version mismatch on ${execution.docRef?.path ?: group.canonicalDocId}; queued for retry."
+                                            )
+                                        )
+                                        failedKeysInRun += groupKey
+                                        if (collectionName == FirestoreCollections.TRANSACTIONS) {
+                                            failedTxnIdsInRun += group.canonicalDocId
+                                        }
                                         failedRetryable++
                                         passFailedRetryable++
-                                        batchHadFailure = true
-                                        haltedOnFailure = true
-                                        break
+                                        batchCompletedCleanly = false
+                                        consecutiveNetworkFailures++
+                                        if (consecutiveNetworkFailures >= MAX_CONSECUTIVE_NETWORK_FAILURES) {
+                                            haltedOnFailure = true
+                                            batchHadFatalHalt = true
+                                            break
+                                        }
+                                        continue
                                     }
                                     if (execution.verifyAfterCommit && execution.docRef != null) {
                                         verifiedReadBacks++
                                     }
                                     syncQueueDao.markSynced(item.id)
+                                    diagnosticsStore.remove(item.id)
                                     if (group.supersededIds.isNotEmpty()) {
                                         group.supersededIds.chunked(200).forEach { chunk ->
                                             syncQueueDao.markManySynced(chunk)
+                                            diagnosticsStore.removeByIds(chunk)
                                         }
                                         coalescedDuplicates += group.supersededIds.size
                                     }
                                     synced++
                                 }
                                 ItemSyncOutcome.SKIPPED_DUPLICATE -> {
+                                    consecutiveNetworkFailures = 0
                                     syncQueueDao.markSynced(item.id)
+                                    diagnosticsStore.remove(item.id)
                                     if (group.supersededIds.isNotEmpty()) {
                                         group.supersededIds.chunked(200).forEach { chunk ->
                                             syncQueueDao.markManySynced(chunk)
+                                            diagnosticsStore.removeByIds(chunk)
                                         }
                                         coalescedDuplicates += group.supersededIds.size
                                     }
                                     skippedDuplicate++
                                 }
                                 ItemSyncOutcome.CONFLICT -> {
-                                    Log.w(TAG, "Conflict detected for ${item.entityType}:${item.entityId}; preserving remote Firestore & flagging CONFLICT")
+                                    consecutiveNetworkFailures = 0
+                                    val reasonText = execution.reason
+                                        ?: "Remote Cloud document differs from local change on ${item.entityType}:${item.entityId}."
+                                    Log.w(TAG, "Conflict detected for ${item.entityType}:${item.entityId}: $reasonText")
                                     syncQueueDao.markStatusWithoutRetryIncrement(item.id, "CONFLICT")
+                                    diagnosticsStore.record(
+                                        SyncDiagnosticsStore.SyncDiagnosticRecord(
+                                            queueId = item.id,
+                                            entityType = item.entityType,
+                                            entityId = item.entityId,
+                                            operation = item.operation,
+                                            status = "CONFLICT",
+                                            reason = reasonText,
+                                            localSummary = execution.localSummary,
+                                            remoteSummary = execution.remoteSummary,
+                                            canRetryAsUpdate = execution.canRetryAsUpdate
+                                        )
+                                    )
+                                    failedKeysInRun += groupKey
+                                    if (collectionName == FirestoreCollections.TRANSACTIONS) {
+                                        failedTxnIdsInRun += group.canonicalDocId
+                                    }
                                     conflicts++
                                 }
                                 ItemSyncOutcome.INVALID_PERMANENT -> {
+                                    consecutiveNetworkFailures = 0
+                                    val reasonText = execution.reason
+                                        ?: "Record data incomplete or forbidden for ${item.entityType}:${item.entityId}."
                                     syncQueueDao.markStatusWithoutRetryIncrement(item.id, "FAILED_PERMANENT")
+                                    diagnosticsStore.record(
+                                        SyncDiagnosticsStore.SyncDiagnosticRecord(
+                                            queueId = item.id,
+                                            entityType = item.entityType,
+                                            entityId = item.entityId,
+                                            operation = item.operation,
+                                            status = "FAILED_PERMANENT",
+                                            reason = reasonText,
+                                            localSummary = execution.localSummary,
+                                            remoteSummary = execution.remoteSummary,
+                                            canRetryAsUpdate = false
+                                        )
+                                    )
+                                    failedKeysInRun += groupKey
                                     failedPermanent++
                                 }
                             }
                         } catch (e: Exception) {
                             val ffe = e as? com.google.firebase.firestore.FirebaseFirestoreException
                             if (ffe?.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                                Log.w(TAG, "Firestore PERMISSION_DENIED on ${item.entityType}:${item.entityId}; marking CONFLICT to protect data", e)
+                                consecutiveNetworkFailures = 0
+                                val msg = "Firestore rule denied write on ${item.entityType}:${item.entityId} (${ffe.message ?: "PERMISSION_DENIED"})."
+                                Log.w(TAG, msg, e)
                                 syncQueueDao.markStatusWithoutRetryIncrement(item.id, "CONFLICT")
+                                diagnosticsStore.record(
+                                    SyncDiagnosticsStore.SyncDiagnosticRecord(
+                                        queueId = item.id,
+                                        entityType = item.entityType,
+                                        entityId = item.entityId,
+                                        operation = item.operation,
+                                        status = "CONFLICT",
+                                        reason = msg,
+                                        canRetryAsUpdate = item.operation.equals("INSERT", ignoreCase = true)
+                                    )
+                                )
+                                failedKeysInRun += groupKey
+                                if (collectionName == FirestoreCollections.TRANSACTIONS) {
+                                    failedTxnIdsInRun += group.canonicalDocId
+                                }
                                 conflicts++
                             } else if (!isRetryableFirestoreException(e)) {
+                                consecutiveNetworkFailures = 0
+                                val msg = "Non-retryable Firestore error (${ffe?.code?.name ?: e::class.java.simpleName}): ${e.message ?: "Unknown"}."
                                 Log.e(TAG, "Non-retryable sync failure on ${item.entityType}:${item.entityId}", e)
                                 syncQueueDao.markStatusWithoutRetryIncrement(item.id, "FAILED_PERMANENT")
+                                diagnosticsStore.record(
+                                    SyncDiagnosticsStore.SyncDiagnosticRecord(
+                                        queueId = item.id,
+                                        entityType = item.entityType,
+                                        entityId = item.entityId,
+                                        operation = item.operation,
+                                        status = "FAILED_PERMANENT",
+                                        reason = msg
+                                    )
+                                )
+                                failedKeysInRun += groupKey
                                 failedPermanent++
                             } else {
-                                Log.e(TAG, "Transient sync failure on ${item.entityType}:${item.entityId} (retryCount=${item.retryCount}); halting batch ${batchIdx + 1}", e)
+                                val errDetail = "${ffe?.code?.name ?: e::class.java.simpleName}: ${e.message ?: "Transient error"}"
+                                Log.e(TAG, "Transient sync failure on ${item.entityType}:${item.entityId} (retryCount=${item.retryCount}): $errDetail", e)
                                 syncQueueDao.updateStatus(item.id, "FAILED")
+                                diagnosticsStore.record(
+                                    SyncDiagnosticsStore.SyncDiagnosticRecord(
+                                        queueId = item.id,
+                                        entityType = item.entityType,
+                                        entityId = item.entityId,
+                                        operation = item.operation,
+                                        status = "FAILED",
+                                        reason = errDetail
+                                    )
+                                )
+                                failedKeysInRun += groupKey
+                                if (collectionName == FirestoreCollections.TRANSACTIONS) {
+                                    failedTxnIdsInRun += group.canonicalDocId
+                                }
                                 failedRetryable++
                                 passFailedRetryable++
-                                batchHadFailure = true
-                                haltedOnFailure = true
-                                break
+                                batchCompletedCleanly = false
+
+                                if (ffe?.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED) {
+                                    haltedOnFailure = true
+                                    batchHadFatalHalt = true
+                                    break
+                                }
+                                if (isNetworkOrConnectivityException(e)) {
+                                    consecutiveNetworkFailures++
+                                    if (consecutiveNetworkFailures >= MAX_CONSECUTIVE_NETWORK_FAILURES) {
+                                        Log.w(TAG, "Halting remaining batches after $consecutiveNetworkFailures consecutive connectivity failures.")
+                                        haltedOnFailure = true
+                                        batchHadFatalHalt = true
+                                        break
+                                    }
+                                }
                             }
                         }
                     }
 
                     syncQueueDao.clearSyncedItems()
-                    if (batchHadFailure) {
-                        break
-                    } else {
+                    if (batchCompletedCleanly) {
                         batchesCompleted++
+                    }
+                    if (batchHadFatalHalt) {
+                        break
                     }
                 }
 
@@ -567,7 +767,7 @@ class SalzaSyncWorker(
             }
 
             val remaining = syncQueueDao.getRetryableCount(MAX_RETRY_COUNT)
-            return OutboundSyncResult(
+            return@withLock OutboundSyncResult(
                 attempted = attempted,
                 synced = synced,
                 skippedDuplicate = skippedDuplicate,
@@ -594,7 +794,11 @@ class SalzaSyncWorker(
             val outcome: ItemSyncOutcome,
             val docRef: DocumentReference? = null,
             val expectedVersion: Long? = null,
-            val verifyAfterCommit: Boolean = false
+            val verifyAfterCommit: Boolean = false,
+            val reason: String? = null,
+            val localSummary: String = "",
+            val remoteSummary: String = "",
+            val canRetryAsUpdate: Boolean = false
         )
 
         private suspend fun verifyRemoteDocumentWritten(
@@ -604,16 +808,25 @@ class SalzaSyncWorker(
             return try {
                 val snap = try {
                     docRef.get(Source.SERVER).await()
-                } catch (serverErr: Exception) {
-                    if (isRetryableFirestoreException(serverErr)) {
-                        docRef.get().await()
+                } catch (firstErr: Exception) {
+                    if (isRetryableFirestoreException(firstErr)) {
+                        delay(150L)
+                        try {
+                            docRef.get(Source.SERVER).await()
+                        } catch (secondErr: Exception) {
+                            if (isRetryableFirestoreException(secondErr)) {
+                                docRef.get().await()
+                            } else {
+                                throw secondErr
+                            }
+                        }
                     } else {
-                        throw serverErr
+                        throw firstErr
                     }
                 }
                 if (!snap.exists()) return false
                 if (expectedVersion != null) {
-                    val remoteVersion = snap.getLong("version") ?: 1L
+                    val remoteVersion = snap.safeLong("version") ?: 1L
                     remoteVersion >= expectedVersion
                 } else {
                     true
@@ -687,16 +900,21 @@ class SalzaSyncWorker(
                 }
 
                 // Immutable fields must match remote document
+                val remoteCode = snap.safeString("code") ?: acc.code
+                val remoteCat = snap.safeString("category") ?: acc.category
+                val remoteSub = snap.safeString("subCategory") ?: acc.subCategory
+                val remoteSys = snap.safeBoolean("isSystem") ?: acc.isSystem
+                val remoteOpen = snap.safeDouble("openingBalance") ?: acc.openingBalance
                 val immutableMismatch =
-                    (snap.getString("code") ?: acc.code) != acc.code ||
-                        (snap.getString("category") ?: acc.category) != acc.category ||
-                        (snap.getString("subCategory") ?: acc.subCategory) != acc.subCategory ||
-                        (snap.getBoolean("isSystem") ?: acc.isSystem) != acc.isSystem ||
-                        !sameDouble(snap.getDouble("openingBalance") ?: acc.openingBalance, acc.openingBalance)
+                    remoteCode != acc.code ||
+                        remoteCat != acc.category ||
+                        remoteSub != acc.subCategory ||
+                        remoteSys != acc.isSystem ||
+                        !sameDouble(remoteOpen, acc.openingBalance)
 
-                val remoteName = snap.getString("name")
-                val remoteActive = snap.getBoolean("isActive")
-                val remotePartyType = snap.getString("partyType")
+                val remoteName = snap.safeString("name")
+                val remoteActive = snap.safeBoolean("isActive")
+                val remotePartyType = snap.safeString("partyType")
                 val mutableMatches = remoteName == acc.name &&
                     remoteActive == acc.isActive &&
                     sameText(remotePartyType, acc.partyType)
@@ -705,11 +923,23 @@ class SalzaSyncWorker(
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SKIPPED_DUPLICATE)
                 }
                 if (immutableMismatch) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Immutable account field mismatch (code/category/subCategory/openingBalance cannot change on Cloud).",
+                        localSummary = "${acc.code} • ${acc.category}/${acc.subCategory} • Open=${acc.openingBalance}",
+                        remoteSummary = "$remoteCode • $remoteCat/$remoteSub • Open=$remoteOpen",
+                        canRetryAsUpdate = false
+                    )
                 }
-                val remoteVersion = (snap.getLong("version") ?: 1L).coerceAtLeast(1L)
+                val remoteVersion = (snap.safeLong("version") ?: 1L).coerceAtLeast(1L)
                 if (item.operation.equals("INSERT", ignoreCase = true) && remoteVersion > 1L) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Local INSERT differs from already-updated Cloud account (v$remoteVersion).",
+                        localSummary = "Name=${acc.name}, Active=${acc.isActive}",
+                        remoteSummary = "Name=$remoteName, Active=$remoteActive (v$remoteVersion)",
+                        canRetryAsUpdate = true
+                    )
                 }
                 val nextVersion = remoteVersion + 1L
                 tx.update(
@@ -780,15 +1010,21 @@ class SalzaSyncWorker(
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SYNCED, docRef, 1L, true)
                 }
 
-                if (snap.getString("description") == color.description &&
-                    snap.getBoolean("isActive") == color.isActive &&
-                    snap.getString("hexCode") == color.hexCode
+                if (snap.safeString("description") == color.description &&
+                    snap.safeBoolean("isActive") == color.isActive &&
+                    snap.safeString("hexCode") == color.hexCode
                 ) {
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SKIPPED_DUPLICATE)
                 }
-                val remoteVersion = (snap.getLong("version") ?: 1L).coerceAtLeast(1L)
+                val remoteVersion = (snap.safeLong("version") ?: 1L).coerceAtLeast(1L)
                 if (item.operation.equals("INSERT", ignoreCase = true) && remoteVersion > 1L) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Local stone color INSERT differs from Cloud doc (v$remoteVersion).",
+                        localSummary = "Hex=${color.hexCode}, Active=${color.isActive}",
+                        remoteSummary = "Hex=${snap.safeString("hexCode")}, Active=${snap.safeBoolean("isActive")} (v$remoteVersion)",
+                        canRetryAsUpdate = true
+                    )
                 }
                 val nextVersion = remoteVersion + 1L
                 tx.update(
@@ -855,14 +1091,20 @@ class SalzaSyncWorker(
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SYNCED, docRef, 1L, true)
                 }
 
-                if (snap.getBoolean("isActive") == roomWidth.isActive &&
-                    snap.getBoolean("isCustom") == roomWidth.isCustom
+                if (snap.safeBoolean("isActive") == roomWidth.isActive &&
+                    snap.safeBoolean("isCustom") == roomWidth.isCustom
                 ) {
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SKIPPED_DUPLICATE)
                 }
-                val remoteVersion = (snap.getLong("version") ?: 1L).coerceAtLeast(1L)
+                val remoteVersion = (snap.safeLong("version") ?: 1L).coerceAtLeast(1L)
                 if (item.operation.equals("INSERT", ignoreCase = true) && remoteVersion > 1L) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Local slab width INSERT differs from Cloud doc (v$remoteVersion).",
+                        localSummary = "Width=${roomWidth.widthInches}\", Active=${roomWidth.isActive}",
+                        remoteSummary = "Active=${snap.safeBoolean("isActive")} (v$remoteVersion)",
+                        canRetryAsUpdate = true
+                    )
                 }
                 val nextVersion = remoteVersion + 1L
                 tx.update(
@@ -966,9 +1208,9 @@ class SalzaSyncWorker(
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SYNCED, docRef, 1L, true)
                 }
 
-                val remoteCuttingStatus = snap.getString("cuttingStatus") ?: "RAW"
-                val remotePurchaseStatus = snap.getString("purchaseStatus") ?: "FINALIZED"
-                val remoteWeightTons = snap.getDouble("weightTons") ?: 0.0
+                val remoteCuttingStatus = snap.safeString("cuttingStatus") ?: "RAW"
+                val remotePurchaseStatus = snap.safeString("purchaseStatus") ?: "FINALIZED"
+                val remoteWeightTons = snap.safeDouble("weightTons") ?: 0.0
                 val safePurchaseStatus = if (remotePurchaseStatus == "FINALIZED" &&
                     resolved.purchaseStatus !in setOf("FINALIZED", "REVISED", "REVERSED")
                 ) {
@@ -978,12 +1220,12 @@ class SalzaSyncWorker(
                 }
 
                 val isEquivalent = remoteCuttingStatus == resolved.cuttingStatus &&
-                    sameText(snap.getString("cuttingCompany"), resolved.cuttingCompany) &&
-                    sameText(snap.getString("notes"), resolved.notes) &&
-                    sameDouble(snap.getDouble("producedSqft") ?: 0.0, resolved.producedSqft) &&
-                    sameText(snap.getString("vehicleNumber"), resolved.vehicleNumber) &&
+                    sameText(snap.safeString("cuttingCompany"), resolved.cuttingCompany) &&
+                    sameText(snap.safeString("notes"), resolved.notes) &&
+                    sameDouble(snap.safeDouble("producedSqft") ?: 0.0, resolved.producedSqft) &&
+                    sameText(snap.safeString("vehicleNumber"), resolved.vehicleNumber) &&
                     sameDouble(remoteWeightTons, resolved.weightTons) &&
-                    sameText(snap.getString("auditHistoryJson"), resolved.auditHistoryJson) &&
+                    sameText(snap.safeString("auditHistoryJson"), resolved.auditHistoryJson) &&
                     remotePurchaseStatus == safePurchaseStatus
 
                 if (isEquivalent) {
@@ -992,21 +1234,54 @@ class SalzaSyncWorker(
 
                 // Conflict guards matching firestore.rules progression & weight invariants
                 if (remoteCuttingStatus == "REVERSED" && resolved.cuttingStatus != "REVERSED") {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Cloud block is already REVERSED while local block has status '${resolved.cuttingStatus}'.",
+                        localSummary = "Cutting=${resolved.cuttingStatus}, Weight=${resolved.weightTons}t",
+                        remoteSummary = "Cutting=$remoteCuttingStatus, Weight=${remoteWeightTons}t",
+                        canRetryAsUpdate = false
+                    )
                 }
                 if ((remoteCuttingStatus == "SLICED" || remoteCuttingStatus == "SOLD_RAW") &&
                     resolved.cuttingStatus !in setOf(remoteCuttingStatus, "REVERSED")
                 ) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Cloud block status '$remoteCuttingStatus' cannot revert to local '${resolved.cuttingStatus}'.",
+                        localSummary = "Cutting=${resolved.cuttingStatus}, Weight=${resolved.weightTons}t",
+                        remoteSummary = "Cutting=$remoteCuttingStatus, Weight=${remoteWeightTons}t",
+                        canRetryAsUpdate = false
+                    )
                 }
                 if (!sameDouble(remoteWeightTons, resolved.weightTons) &&
                     remoteCuttingStatus !in setOf("RAW", "PROCESSING", "IN_CUTTING")
                 ) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Weight differs (${resolved.weightTons}t local vs ${remoteWeightTons}t Cloud) after block reached '$remoteCuttingStatus'.",
+                        localSummary = "Weight=${resolved.weightTons}t, Cutting=${resolved.cuttingStatus}",
+                        remoteSummary = "Weight=${remoteWeightTons}t, Cutting=$remoteCuttingStatus",
+                        canRetryAsUpdate = false
+                    )
                 }
-                val remoteVersion = (snap.getLong("version") ?: 1L).coerceAtLeast(1L)
+                val remoteVersion = (snap.safeLong("version") ?: 1L).coerceAtLeast(1L)
                 if (item.operation.equals("INSERT", ignoreCase = true) && remoteVersion > 1L) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Local raw block INSERT differs from Cloud doc (v$remoteVersion).",
+                        localSummary = "Cutting=${resolved.cuttingStatus}, Weight=${resolved.weightTons}t, Produced=${resolved.producedSqft}",
+                        remoteSummary = "Cutting=$remoteCuttingStatus, Weight=${remoteWeightTons}t, Produced=${snap.safeDouble("producedSqft") ?: 0.0} (v$remoteVersion)",
+                        canRetryAsUpdate = true
+                    )
+                }
+
+                // Preserve exact remote weightTons when within tolerance or immutable to prevent float-precision rule denials
+                val safeWeightTons = if (sameDouble(remoteWeightTons, resolved.weightTons) ||
+                    remoteCuttingStatus !in setOf("RAW", "PROCESSING", "IN_CUTTING")
+                ) {
+                    remoteWeightTons
+                } else {
+                    resolved.weightTons
                 }
 
                 val nextVersion = remoteVersion + 1L
@@ -1018,7 +1293,7 @@ class SalzaSyncWorker(
                         "notes" to resolved.notes,
                         "producedSqft" to resolved.producedSqft,
                         "vehicleNumber" to resolved.vehicleNumber,
-                        "weightTons" to resolved.weightTons,
+                        "weightTons" to safeWeightTons,
                         "auditHistoryJson" to resolved.auditHistoryJson,
                         "purchaseStatus" to safePurchaseStatus,
                         "version" to nextVersion,
@@ -1047,7 +1322,8 @@ class SalzaSyncWorker(
                 }.await()
             }
 
-            val block = findRoomRawBlock(db, item.entityId) ?: return ItemSyncExecution(ItemSyncOutcome.INVALID_PERMANENT)
+            val block = findRoomRawBlock(db, item.entityId)
+                ?: return ItemSyncExecution(ItemSyncOutcome.INVALID_PERMANENT, reason = "Raw block '${item.entityId}' no longer exists in Room.")
             val docId = CloudMigrationDryRunEngine.sanitizeFirestoreDocId(block.blockNumber)
             val docRef = orgCollectionDoc(firestore, orgId, FirestoreCollections.RAW_BLOCK_FINANCIALS, docId)
 
@@ -1078,26 +1354,32 @@ class SalzaSyncWorker(
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SYNCED, docRef, 1L, true)
                 }
 
-                val isEquivalent = sameText(snap.getString("supplierName"), block.supplierName) &&
-                    sameDouble(snap.getDouble("ratePerTon") ?: 0.0, block.ratePerTon) &&
-                    sameDouble(snap.getDouble("purchaseCost") ?: 0.0, block.purchaseCost) &&
-                    sameDouble(snap.getDouble("freightCost") ?: 0.0, block.freightCost) &&
-                    sameDouble(snap.getDouble("totalLandedCost") ?: 0.0, block.totalLandedCost) &&
-                    sameDouble(snap.getDouble("cuttingCost") ?: 0.0, block.cuttingCost) &&
-                    sameDouble(snap.getDouble("additionalCuttingCharges") ?: 0.0, block.additionalCuttingCharges) &&
-                    sameDouble(snap.getDouble("totalProductionCost") ?: 0.0, block.totalProductionCost) &&
-                    sameDouble(snap.getDouble("costPerSqft") ?: 0.0, block.costPerSqft) &&
-                    sameDouble(snap.getDouble("saleAmount"), block.saleAmount) &&
-                    sameText(snap.getString("buyerName"), block.buyerName) &&
-                    sameDouble(snap.getDouble("provisionalRate") ?: 0.0, block.provisionalRate)
+                val isEquivalent = sameText(snap.safeString("supplierName"), block.supplierName) &&
+                    sameDouble(snap.safeDouble("ratePerTon") ?: 0.0, block.ratePerTon) &&
+                    sameDouble(snap.safeDouble("purchaseCost") ?: 0.0, block.purchaseCost) &&
+                    sameDouble(snap.safeDouble("freightCost") ?: 0.0, block.freightCost) &&
+                    sameDouble(snap.safeDouble("totalLandedCost") ?: 0.0, block.totalLandedCost) &&
+                    sameDouble(snap.safeDouble("cuttingCost") ?: 0.0, block.cuttingCost) &&
+                    sameDouble(snap.safeDouble("additionalCuttingCharges") ?: 0.0, block.additionalCuttingCharges) &&
+                    sameDouble(snap.safeDouble("totalProductionCost") ?: 0.0, block.totalProductionCost) &&
+                    sameDouble(snap.safeDouble("costPerSqft") ?: 0.0, block.costPerSqft) &&
+                    sameDouble(snap.safeDouble("saleAmount"), block.saleAmount) &&
+                    sameText(snap.safeString("buyerName"), block.buyerName) &&
+                    sameDouble(snap.safeDouble("provisionalRate") ?: 0.0, block.provisionalRate)
 
                 if (isEquivalent) {
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SKIPPED_DUPLICATE)
                 }
 
-                val remoteVersion = (snap.getLong("version") ?: 1L).coerceAtLeast(1L)
+                val remoteVersion = (snap.safeLong("version") ?: 1L).coerceAtLeast(1L)
                 if (item.operation.equals("INSERT", ignoreCase = true) && remoteVersion > 1L) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Local raw block financial INSERT differs from updated Cloud doc (v$remoteVersion).",
+                        localSummary = "Rate=${block.ratePerTon}, TotalProd=${block.totalProductionCost}, Cost/sqft=${block.costPerSqft}",
+                        remoteSummary = "Rate=${snap.safeDouble("ratePerTon") ?: 0.0}, TotalProd=${snap.safeDouble("totalProductionCost") ?: 0.0}, Cost/sqft=${snap.safeDouble("costPerSqft") ?: 0.0} (v$remoteVersion)",
+                        canRetryAsUpdate = true
+                    )
                 }
 
                 val nextVersion = remoteVersion + 1L
@@ -1189,17 +1471,23 @@ class SalzaSyncWorker(
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SYNCED, docRef, 1L, true)
                 }
 
-                val remoteTotal = snap.getDouble("totalSqft") ?: slab.totalSqft
+                val remoteTotal = snap.safeDouble("totalSqft") ?: slab.totalSqft
                 if (abs(remoteTotal - slab.totalSqft) > 0.01) {
                     Log.w(TAG, "Slab ${slab.slabId} totalSqft conflict ($remoteTotal -> ${slab.totalSqft}); skipping immutable field update.")
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Immutable slab totalSqft differs between local Room (${slab.totalSqft} sqft) and Cloud ($remoteTotal sqft).",
+                        localSummary = "Total=${slab.totalSqft}, Avail=${slab.availableSqft}, Sold=${slab.soldSqft}",
+                        remoteSummary = "Total=$remoteTotal, Avail=${snap.safeDouble("availableSqft") ?: 0.0}, Sold=${snap.safeDouble("soldSqft") ?: 0.0}",
+                        canRetryAsUpdate = false
+                    )
                 }
 
-                val remoteSold = snap.getDouble("soldSqft") ?: 0.0
-                val remoteAvail = snap.getDouble("availableSqft") ?: 0.0
-                val remotePieces = snap.getLong("quantityPieces")?.toInt() ?: slab.quantityPieces
-                val remoteStatus = snap.getString("status") ?: "IN_STOCK"
-                val remoteNotes = snap.getString("notes") ?: ""
+                val remoteSold = snap.safeDouble("soldSqft") ?: 0.0
+                val remoteAvail = snap.safeDouble("availableSqft") ?: 0.0
+                val remotePieces = snap.safeLong("quantityPieces")?.toInt() ?: slab.quantityPieces
+                val remoteStatus = snap.safeString("status") ?: "IN_STOCK"
+                val remoteNotes = snap.safeString("notes") ?: ""
                 if (sameDouble(remoteSold, slab.soldSqft) &&
                     sameDouble(remoteAvail, slab.availableSqft) &&
                     remotePieces == slab.quantityPieces &&
@@ -1210,11 +1498,31 @@ class SalzaSyncWorker(
                 }
 
                 if (remoteStatus == "REVERSED" && slab.status != "REVERSED") {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Cloud slab is already REVERSED while local slab is '${slab.status}'.",
+                        localSummary = "Status=${slab.status}, Avail=${slab.availableSqft}",
+                        remoteSummary = "Status=$remoteStatus, Avail=$remoteAvail",
+                        canRetryAsUpdate = false
+                    )
                 }
-                val remoteVersion = (snap.getLong("version") ?: 1L).coerceAtLeast(1L)
+                val remoteVersion = (snap.safeLong("version") ?: 1L).coerceAtLeast(1L)
                 if (item.operation.equals("INSERT", ignoreCase = true) && remoteVersion > 1L) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Local slab INSERT differs from updated Cloud doc (v$remoteVersion).",
+                        localSummary = "Avail=${slab.availableSqft}, Sold=${slab.soldSqft}, Pcs=${slab.quantityPieces}",
+                        remoteSummary = "Avail=$remoteAvail, Sold=$remoteSold, Pcs=$remotePieces (v$remoteVersion)",
+                        canRetryAsUpdate = true
+                    )
+                }
+
+                // Reconcile sold/available sqft cleanly against Cloud totalSqft so firestore.rules 0.01 check never fails
+                val safeSoldSqft = slab.soldSqft.coerceIn(0.0, remoteTotal)
+                val safeAvailableSqft = if (abs((slab.availableSqft + safeSoldSqft) - remoteTotal) > 0.001) {
+                    (remoteTotal - safeSoldSqft).coerceAtLeast(0.0)
+                } else {
+                    slab.availableSqft.coerceAtLeast(0.0)
                 }
 
                 val nextVersion = remoteVersion + 1L
@@ -1222,8 +1530,8 @@ class SalzaSyncWorker(
                     docRef,
                     mapOf(
                         "quantityPieces" to slab.quantityPieces,
-                        "soldSqft" to slab.soldSqft,
-                        "availableSqft" to slab.availableSqft,
+                        "soldSqft" to safeSoldSqft,
+                        "availableSqft" to safeAvailableSqft,
                         "status" to slab.status,
                         "notes" to slab.notes,
                         "version" to nextVersion,
@@ -1253,7 +1561,7 @@ class SalzaSyncWorker(
             }
 
             val slab = db.inventoryDao().getFinishedSlab(item.entityId)
-                ?: return ItemSyncExecution(ItemSyncOutcome.INVALID_PERMANENT)
+                ?: return ItemSyncExecution(ItemSyncOutcome.INVALID_PERMANENT, reason = "Finished slab '${item.entityId}' no longer exists in Room.")
             val docId = CloudMigrationDryRunEngine.sanitizeFirestoreDocId(slab.slabId)
             val docRef = orgCollectionDoc(firestore, orgId, FirestoreCollections.FINISHED_SLAB_FINANCIALS, docId)
             val valuation = slab.availableSqft * slab.costPerSqft
@@ -1277,17 +1585,26 @@ class SalzaSyncWorker(
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SYNCED, docRef, 1L, true)
                 }
 
-                val isEquivalent = sameDouble(snap.getDouble("costPerSqft") ?: 0.0, slab.costPerSqft) &&
-                    sameDouble(snap.getDouble("sellingRatePerSqft") ?: 0.0, slab.sellingRatePerSqft) &&
-                    sameDouble(snap.getDouble("totalValuation") ?: 0.0, valuation)
+                val remoteCost = snap.safeDouble("costPerSqft") ?: 0.0
+                val remoteSell = snap.safeDouble("sellingRatePerSqft") ?: 0.0
+                val remoteVal = snap.safeDouble("totalValuation") ?: 0.0
+                val isEquivalent = sameDouble(remoteCost, slab.costPerSqft) &&
+                    sameDouble(remoteSell, slab.sellingRatePerSqft) &&
+                    sameDouble(remoteVal, valuation)
 
                 if (isEquivalent) {
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SKIPPED_DUPLICATE)
                 }
 
-                val remoteVersion = (snap.getLong("version") ?: 1L).coerceAtLeast(1L)
+                val remoteVersion = (snap.safeLong("version") ?: 1L).coerceAtLeast(1L)
                 if (item.operation.equals("INSERT", ignoreCase = true) && remoteVersion > 1L) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Local slab financials INSERT differs from updated Cloud doc (v$remoteVersion).",
+                        localSummary = "Cost=${slab.costPerSqft}/sqft, Sell=${slab.sellingRatePerSqft}/sqft, Val=$valuation",
+                        remoteSummary = "Cost=$remoteCost/sqft, Sell=$remoteSell/sqft, Val=$remoteVal (v$remoteVersion)",
+                        canRetryAsUpdate = true
+                    )
                 }
 
                 val nextVersion = remoteVersion + 1L
@@ -1363,32 +1680,38 @@ class SalzaSyncWorker(
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SYNCED, docRef, 1L, true)
                 }
 
-                val isEquivalent = sameDouble(snap.getDouble("producedSqft") ?: 0.0, cr.producedSqft.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("wasteTons") ?: 0.0, cr.wasteTons.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("wastageSqft") ?: 0.0, cr.wastageSqft.coerceAtLeast(0.0)) &&
-                    sameText(snap.getString("completionDateString"), cr.completionDateString) &&
-                    sameText(snap.getString("status"), cr.status) &&
-                    sameText(snap.getString("notes"), cr.notes) &&
-                    sameDouble(snap.getDouble("dispatchWeightTons") ?: 0.0, cr.dispatchWeightTons.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("cutterCharges") ?: 0.0, cr.cutterCharges.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("cuttingRatePerTon") ?: 0.0, cr.cuttingRatePerTon.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("bladeCharges") ?: 0.0, cr.bladeCharges.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("laborCharges") ?: 0.0, cr.laborCharges.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("loadingUnloadingCharges") ?: 0.0, cr.loadingUnloadingCharges.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("transportCharges") ?: 0.0, cr.transportCharges.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("totalCuttingCost") ?: 0.0, cr.totalCuttingCost.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("paidAmount") ?: 0.0, cr.paidAmount.coerceAtLeast(0.0))
+                val isEquivalent = sameDouble(snap.safeDouble("producedSqft") ?: 0.0, cr.producedSqft.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("wasteTons") ?: 0.0, cr.wasteTons.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("wastageSqft") ?: 0.0, cr.wastageSqft.coerceAtLeast(0.0)) &&
+                    sameText(snap.safeString("completionDateString"), cr.completionDateString) &&
+                    sameText(snap.safeString("status"), cr.status) &&
+                    sameText(snap.safeString("notes"), cr.notes) &&
+                    sameDouble(snap.safeDouble("dispatchWeightTons") ?: 0.0, cr.dispatchWeightTons.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("cutterCharges") ?: 0.0, cr.cutterCharges.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("cuttingRatePerTon") ?: 0.0, cr.cuttingRatePerTon.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("bladeCharges") ?: 0.0, cr.bladeCharges.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("laborCharges") ?: 0.0, cr.laborCharges.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("loadingUnloadingCharges") ?: 0.0, cr.loadingUnloadingCharges.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("transportCharges") ?: 0.0, cr.transportCharges.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("totalCuttingCost") ?: 0.0, cr.totalCuttingCost.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("paidAmount") ?: 0.0, cr.paidAmount.coerceAtLeast(0.0))
 
                 if (isEquivalent) {
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SKIPPED_DUPLICATE)
                 }
 
-                val remoteVersion = (snap.getLong("version") ?: 1L).coerceAtLeast(1L)
+                val remoteVersion = (snap.safeLong("version") ?: 1L).coerceAtLeast(1L)
                 if (item.operation.equals("INSERT", ignoreCase = true) && remoteVersion > 1L) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Local cutting record INSERT differs from updated Cloud doc (v$remoteVersion).",
+                        localSummary = "Status=${cr.status}, Produced=${cr.producedSqft} sqft, Cost=${cr.totalCuttingCost}",
+                        remoteSummary = "Status=${snap.safeString("status")}, Produced=${snap.safeDouble("producedSqft") ?: 0.0} sqft, Cost=${snap.safeDouble("totalCuttingCost") ?: 0.0} (v$remoteVersion)",
+                        canRetryAsUpdate = true
+                    )
                 }
 
-                val remoteDispatchWeight = snap.getDouble("dispatchWeightTons") ?: 0.0
+                val remoteDispatchWeight = snap.safeDouble("dispatchWeightTons") ?: 0.0
                 val safeDispatchWeight = when {
                     cr.dispatchWeightTons > 0.0 -> cr.dispatchWeightTons
                     remoteDispatchWeight > 0.0 -> remoteDispatchWeight
@@ -1433,7 +1756,7 @@ class SalzaSyncWorker(
                 return ItemSyncExecution(ItemSyncOutcome.INVALID_PERMANENT)
             }
             val cr: CuttingRecordEntity = db.inventoryDao().getCuttingRecordById(item.entityId)
-                ?: return ItemSyncExecution(ItemSyncOutcome.INVALID_PERMANENT)
+                ?: return ItemSyncExecution(ItemSyncOutcome.INVALID_PERMANENT, reason = "Cutting record '${item.entityId}' no longer exists in Room.")
 
             val docId = CloudMigrationDryRunEngine.sanitizeFirestoreDocId(cr.id)
             val docRef = orgCollectionDoc(firestore, orgId, FirestoreCollections.CUTTING_RECORD_FINANCIALS, docId)
@@ -1463,22 +1786,28 @@ class SalzaSyncWorker(
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SYNCED, docRef, 1L, true)
                 }
 
-                val isEquivalent = sameDouble(snap.getDouble("cutterCharges") ?: 0.0, cr.cutterCharges.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("cuttingRatePerTon") ?: 0.0, cr.cuttingRatePerTon.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("bladeCharges") ?: 0.0, cr.bladeCharges.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("laborCharges") ?: 0.0, cr.laborCharges.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("loadingUnloadingCharges") ?: 0.0, cr.loadingUnloadingCharges.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("transportCharges") ?: 0.0, cr.transportCharges.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("totalCuttingCost") ?: 0.0, cr.totalCuttingCost.coerceAtLeast(0.0)) &&
-                    sameDouble(snap.getDouble("paidAmount") ?: 0.0, cr.paidAmount.coerceAtLeast(0.0))
+                val isEquivalent = sameDouble(snap.safeDouble("cutterCharges") ?: 0.0, cr.cutterCharges.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("cuttingRatePerTon") ?: 0.0, cr.cuttingRatePerTon.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("bladeCharges") ?: 0.0, cr.bladeCharges.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("laborCharges") ?: 0.0, cr.laborCharges.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("loadingUnloadingCharges") ?: 0.0, cr.loadingUnloadingCharges.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("transportCharges") ?: 0.0, cr.transportCharges.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("totalCuttingCost") ?: 0.0, cr.totalCuttingCost.coerceAtLeast(0.0)) &&
+                    sameDouble(snap.safeDouble("paidAmount") ?: 0.0, cr.paidAmount.coerceAtLeast(0.0))
 
                 if (isEquivalent) {
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SKIPPED_DUPLICATE)
                 }
 
-                val remoteVersion = (snap.getLong("version") ?: 1L).coerceAtLeast(1L)
+                val remoteVersion = (snap.safeLong("version") ?: 1L).coerceAtLeast(1L)
                 if (item.operation.equals("INSERT", ignoreCase = true) && remoteVersion > 1L) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Local cutting financials INSERT differs from updated Cloud doc (v$remoteVersion).",
+                        localSummary = "TotalCost=${cr.totalCuttingCost}, Paid=${cr.paidAmount}",
+                        remoteSummary = "TotalCost=${snap.safeDouble("totalCuttingCost") ?: 0.0}, Paid=${snap.safeDouble("paidAmount") ?: 0.0} (v$remoteVersion)",
+                        canRetryAsUpdate = true
+                    )
                 }
 
                 val nextVersion = remoteVersion + 1L
@@ -1540,20 +1869,20 @@ class SalzaSyncWorker(
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SYNCED, docRef, expectedVersion, true)
                 }
 
-                val remoteIdempotency = remoteSnap.getString("idempotencyKey")
+                val remoteIdempotency = remoteSnap.safeString("idempotencyKey")
                 if (queuedIdempotency != null && queuedIdempotency == remoteIdempotency) {
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SKIPPED_DUPLICATE)
                 }
 
                 // Check immutable core financial terms against firestore.rules
                 if (roomTxn != null) {
-                    val remoteAmount = remoteSnap.getDouble("amount") ?: roomTxn.amount
-                    val remoteType = remoteSnap.getString("type") ?: roomTxn.type
-                    val remoteDate = remoteSnap.getLong("date") ?: roomTxn.date
+                    val remoteAmount = remoteSnap.safeDouble("amount") ?: roomTxn.amount
+                    val remoteType = remoteSnap.safeString("type") ?: roomTxn.type
+                    val remoteDate = remoteSnap.safeDateMs("date") ?: roomTxn.date
                     val partyMismatch = remoteSnap.contains("partyName") &&
-                        !sameText(remoteSnap.getString("partyName"), roomTxn.partyName)
+                        !sameText(remoteSnap.safeString("partyName"), roomTxn.partyName)
                     val cashMismatch = remoteSnap.contains("cashAccountId") &&
-                        !sameText(remoteSnap.getString("cashAccountId"), roomTxn.cashAccountId)
+                        !sameText(remoteSnap.safeString("cashAccountId"), roomTxn.cashAccountId)
 
                     if (!sameDouble(remoteAmount, roomTxn.amount) ||
                         remoteType != roomTxn.type ||
@@ -1561,16 +1890,29 @@ class SalzaSyncWorker(
                         partyMismatch ||
                         cashMismatch
                     ) {
-                        Log.w(TAG, "Immutable financial field mismatch for txn $docId; flagging CONFLICT instead of overwriting.")
-                        return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                        val diffs = buildList {
+                            if (!sameDouble(remoteAmount, roomTxn.amount)) add("amount (${roomTxn.amount} vs $remoteAmount)")
+                            if (remoteType != roomTxn.type) add("type (${roomTxn.type} vs $remoteType)")
+                            if (remoteDate != roomTxn.date) add("date (${roomTxn.date} vs $remoteDate)")
+                            if (partyMismatch) add("party (${roomTxn.partyName} vs ${remoteSnap.safeString("partyName")})")
+                            if (cashMismatch) add("cashAccount (${roomTxn.cashAccountId} vs ${remoteSnap.safeString("cashAccountId")})")
+                        }.joinToString(", ")
+                        Log.w(TAG, "Immutable financial field mismatch for txn $docId ($diffs); flagging CONFLICT instead of overwriting.")
+                        return@runTransaction ItemSyncExecution(
+                            outcome = ItemSyncOutcome.CONFLICT,
+                            reason = "Immutable transaction field(s) differ: $diffs. Cloud rules block changing core amount/date/party.",
+                            localSummary = "${roomTxn.type} PKR ${roomTxn.amount} (${roomTxn.partyName ?: "—"})",
+                            remoteSummary = "$remoteType PKR $remoteAmount (${remoteSnap.safeString("partyName") ?: "—"})",
+                            canRetryAsUpdate = false
+                        )
                     }
                 }
 
-                val remotePaid = remoteSnap.getDouble("paidAmount")
-                val remoteReversed = remoteSnap.getBoolean("isReversed") ?: false
-                val remoteStatus = remoteSnap.getString("paymentStatus")
-                val remoteNotes = remoteSnap.getString("notes")
-                val remoteReversalOf = remoteSnap.getString("reversalOfTxnId")
+                val remotePaid = remoteSnap.safeDouble("paidAmount")
+                val remoteReversed = remoteSnap.safeBoolean("isReversed") ?: false
+                val remoteStatus = remoteSnap.safeString("paymentStatus")
+                val remoteNotes = remoteSnap.safeString("notes")
+                val remoteReversalOf = remoteSnap.safeString("reversalOfTxnId")
 
                 val localPaid = roomTxn?.paidAmount ?: optNullableDouble(json, "paidAmount")
                 val localReversed = roomTxn?.isReversed ?: (json?.optBoolean("isReversed", false) ?: false)
@@ -1579,7 +1921,13 @@ class SalzaSyncWorker(
                 val localReversalOf = roomTxn?.reversalOfTxnId ?: optNullableString(json, "reversalOfTxnId")
 
                 if (remoteReversed && !localReversed) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Cloud transaction is already REVERSED while local transaction is active.",
+                        localSummary = "Reversed=$localReversed, Paid=${localPaid ?: 0.0}",
+                        remoteSummary = "Reversed=true, Paid=${remotePaid ?: 0.0}",
+                        canRetryAsUpdate = false
+                    )
                 }
 
                 val isMutableEquivalent = sameDouble(remotePaid, localPaid) &&
@@ -1592,9 +1940,15 @@ class SalzaSyncWorker(
                     return@runTransaction ItemSyncExecution(ItemSyncOutcome.SKIPPED_DUPLICATE)
                 }
 
-                val remoteVersion = (remoteSnap.getLong("version") ?: 1L).coerceAtLeast(1L)
+                val remoteVersion = (remoteSnap.safeLong("version") ?: 1L).coerceAtLeast(1L)
                 if (item.operation.equals("INSERT", ignoreCase = true) && remoteVersion > 1L) {
-                    return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                    return@runTransaction ItemSyncExecution(
+                        outcome = ItemSyncOutcome.CONFLICT,
+                        reason = "Local transaction INSERT differs from updated Cloud doc (v$remoteVersion).",
+                        localSummary = "Paid=${localPaid ?: 0.0}, Status=$localStatus, Rev=$localReversed",
+                        remoteSummary = "Paid=${remotePaid ?: 0.0}, Status=$remoteStatus, Rev=$remoteReversed (v$remoteVersion)",
+                        canRetryAsUpdate = true
+                    )
                 }
 
                 val updatePayload = buildWhitelistedTransactionUpdatePayload(
@@ -1603,7 +1957,11 @@ class SalzaSyncWorker(
                     remoteVersion = remoteVersion,
                     roomTxn = roomTxn,
                     payloadJson = item.payloadJson
-                ) ?: return@runTransaction ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                ) ?: return@runTransaction ItemSyncExecution(
+                    outcome = ItemSyncOutcome.CONFLICT,
+                    reason = "Unable to build safe whitelisted update payload for transaction $docId.",
+                    canRetryAsUpdate = false
+                )
 
                 val nextVersion = (updatePayload["version"] as? Number)?.toLong() ?: (remoteVersion + 1L)
                 tx.update(docRef, updatePayload)
@@ -1636,10 +1994,13 @@ class SalzaSyncWorker(
             return firestore.runTransaction { tx ->
                 val snap = tx.get(docRef)
                 if (snap.exists()) {
-                    return@runTransaction if (snap.getString("transactionId") == je.transactionId) {
+                    return@runTransaction if (snap.safeString("transactionId") == je.transactionId) {
                         ItemSyncExecution(ItemSyncOutcome.SKIPPED_DUPLICATE)
                     } else {
-                        ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                        ItemSyncExecution(
+                            outcome = ItemSyncOutcome.CONFLICT,
+                            reason = "Immutable journal entry $docId maps to different transaction in Cloud (${snap.safeString("transactionId")} vs ${je.transactionId})."
+                        )
                     }
                 }
                 tx.set(
@@ -1684,14 +2045,17 @@ class SalzaSyncWorker(
             return firestore.runTransaction { tx ->
                 val snap = tx.get(docRef)
                 if (snap.exists()) {
-                    val matches = snap.getString("journalEntryId") == journalEntryId &&
-                        snap.getString("accountId") == accountId &&
-                        sameDouble(snap.getDouble("debit") ?: 0.0, debit) &&
-                        sameDouble(snap.getDouble("credit") ?: 0.0, credit)
+                    val matches = snap.safeString("journalEntryId") == journalEntryId &&
+                        snap.safeString("accountId") == accountId &&
+                        sameDouble(snap.safeDouble("debit") ?: 0.0, debit) &&
+                        sameDouble(snap.safeDouble("credit") ?: 0.0, credit)
                     return@runTransaction if (matches) {
                         ItemSyncExecution(ItemSyncOutcome.SKIPPED_DUPLICATE)
                     } else {
-                        ItemSyncExecution(ItemSyncOutcome.CONFLICT)
+                        ItemSyncExecution(
+                            outcome = ItemSyncOutcome.CONFLICT,
+                            reason = "Immutable journal line $docId differs in Cloud (acc=${snap.safeString("accountId")}, dr=${snap.safeDouble("debit")}, cr=${snap.safeDouble("credit")})."
+                        )
                     }
                 }
                 tx.set(
@@ -1764,6 +2128,25 @@ class SalzaSyncWorker(
                     CloudMigrationDryRunEngine.sanitizeFirestoreDocId(it.blockNumber) == key ||
                         it.blockNumber.trim().equals(key.trim(), ignoreCase = true)
                 }
+        }
+
+        fun resolveEntityTypesForCleanup(entityType: String): List<String> {
+            return when (entityType.trim().uppercase(Locale.US)) {
+                "TRANSACTION", "TRANSACTIONS" -> listOf("TRANSACTION", "TRANSACTIONS")
+                "ACCOUNT", "ACCOUNTS" -> listOf("ACCOUNT", "ACCOUNTS")
+                "STONE_COLOR", "STONE_COLORS" -> listOf("STONE_COLOR", "STONE_COLORS")
+                "SLAB_WIDTH", "SLAB_WIDTHS" -> listOf("SLAB_WIDTH", "SLAB_WIDTHS")
+                "RAW_BLOCK", "RAW_BLOCKS" -> listOf("RAW_BLOCK", "RAW_BLOCKS")
+                "RAW_BLOCK_FINANCIAL", "RAW_BLOCK_FINANCIALS" -> listOf("RAW_BLOCK_FINANCIAL", "RAW_BLOCK_FINANCIALS")
+                "FINISHED_SLAB", "FINISHED_SLABS" -> listOf("FINISHED_SLAB", "FINISHED_SLABS")
+                "FINISHED_SLAB_FINANCIAL", "FINISHED_SLAB_FINANCIALS" -> listOf("FINISHED_SLAB_FINANCIAL", "FINISHED_SLAB_FINANCIALS")
+                "CUTTING_RECORD", "CUTTING_RECORDS" -> listOf("CUTTING_RECORD", "CUTTING_RECORDS")
+                "CUTTING_RECORD_FINANCIAL", "CUTTING_RECORD_FINANCIALS" -> listOf("CUTTING_RECORD_FINANCIAL", "CUTTING_RECORD_FINANCIALS")
+                "JOURNAL_ENTRY", "JOURNAL_ENTRIES" -> listOf("JOURNAL_ENTRY", "JOURNAL_ENTRIES")
+                "JOURNAL_LINE", "JOURNAL_LINES" -> listOf("JOURNAL_LINE", "JOURNAL_LINES")
+                "AUDIT_LOG", "AUDIT_LOGS" -> listOf("AUDIT_LOG", "AUDIT_LOGS")
+                else -> listOf(entityType)
+            }
         }
     }
 
