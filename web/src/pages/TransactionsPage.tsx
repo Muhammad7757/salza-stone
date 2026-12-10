@@ -1,4 +1,5 @@
 import { Fragment, useState } from "react";
+import { Plus, Trash2 } from "lucide-react";
 import { DataStateGuard, ModuleToolbar } from "../components/DataStateGuard";
 import { SearchableSelect, type SearchableDropdownOption } from "../components/SearchableSelect";
 import { useErpData } from "../context/ErpDataContext";
@@ -9,6 +10,14 @@ import {
   getCutterDropdownOptions,
   getSupplierDropdownOptions,
 } from "../utils/partyOptions";
+import {
+  collectOtherSelectedSlabIds,
+  computeMultiLineSalePreview,
+  getSelectableSlabsForSaleLine,
+  hasUnselectedStockLot,
+  validateAndBuildMultiLineSale,
+  type AdditionalSlabSaleLineInput,
+} from "../utils/slabSaleLines";
 import { printTransactionInvoice } from "../utils/erpPrint";
 import type { ErpRouteId } from "../types/erp";
 
@@ -71,6 +80,7 @@ export function TransactionsPage({ onNavigate }: TransactionsPageProps) {
   const [aggSlabId, setAggSlabId] = useState("");
   const [aggSqft, setAggSqft] = useState("100");
   const [aggRate, setAggRate] = useState("220");
+  const [extraSaleLines, setExtraSaleLines] = useState<AdditionalSlabSaleLineInput[]>([]);
   const [salePaymentMode, setSalePaymentMode] = useState<"Cash" | "Credit" | "Partial">("Cash");
 
   // Raw Block Sale State
@@ -119,6 +129,7 @@ export function TransactionsPage({ onNavigate }: TransactionsPageProps) {
           } else if (nextType === "SALE") {
             setFormParty(customerOptions[0]?.value ?? "");
             setFormDescription("Finished slab sale");
+            setExtraSaleLines([]);
             const firstSlab = inStockSlabs[0];
             if (firstSlab) {
               setAggSlabId(firstSlab.slabId);
@@ -173,14 +184,21 @@ export function TransactionsPage({ onNavigate }: TransactionsPageProps) {
           })
           .filter((x): x is NonNullable<typeof x> => x !== null && x.sqft > 0.001);
 
-        const activeAggSlab = inStockSlabs.find((s) => s.slabId === aggSlabId) ?? null;
-        const aggSqftNum = activeAggSlab
-          ? Math.min(activeAggSlab.availableSqft, Math.max(0, Number(aggSqft) || 0))
-          : 0;
-        const aggRateNum = Math.max(0, Number(aggRate) || 0);
+        const aggPreview = computeMultiLineSalePreview({
+          primarySlabId: aggSlabId,
+          primarySqft: aggSqft,
+          primaryRate: aggRate,
+          extraLines: extraSaleLines,
+          inStockSlabs,
+        });
+        const activeAggSlab = aggPreview.line1.slab;
+        const totalSlabSaleSqft =
+          slabSaleMode === "AGGREGATE"
+            ? aggPreview.totalSqft
+            : dimSelections.reduce((s, d) => s + d.sqft, 0);
         const totalSlabSaleAmt =
           slabSaleMode === "AGGREGATE"
-            ? aggSqftNum * aggRateNum
+            ? aggPreview.totalAmount
             : dimSelections.reduce((s, d) => s + d.amount, 0);
 
         const handleCreateVoucher = (e: React.FormEvent) => {
@@ -237,27 +255,49 @@ export function TransactionsPage({ onNavigate }: TransactionsPageProps) {
                   ? Math.min(totalSlabSaleAmt, Math.max(0, Number(formPaid) || 0))
                   : 0;
             if (slabSaleMode === "AGGREGATE") {
-              if (!activeAggSlab) {
-                setFormError("Select a finished stock lot.");
+              const validation = validateAndBuildMultiLineSale({
+                primarySlabId: aggSlabId,
+                primarySqft: aggSqft,
+                primaryRate: aggRate,
+                extraLines: extraSaleLines,
+                inStockSlabs,
+              });
+              if (!validation.ok) {
+                setFormError(validation.error);
                 return;
               }
+              const firstSlab = validation.selectedSlabs[0]!;
+              const isMultiLine = validation.allocations.length > 1;
+              const uniqueColors = Array.from(new Set(validation.selectedSlabs.map((s) => s.stoneColor)));
+              const uniqueBlocks = Array.from(new Set(validation.selectedSlabs.map((s) => s.blockNumber)));
+              const aggPaid =
+                salePaymentMode === "Cash"
+                  ? validation.totalAmount
+                  : salePaymentMode === "Partial"
+                    ? Math.min(validation.totalAmount, Math.max(0, Number(formPaid) || 0))
+                    : 0;
               recordTransaction({
                 type: "SALE",
                 saleCategory: "SLAB_SALE",
                 partyName: formParty.trim(),
-                description: formDescription.trim() || `Slab Sale (${activeAggSlab.slabId})`,
-                amount: totalSlabSaleAmt,
-                paidAmount: paid,
+                description:
+                  formDescription.trim() ||
+                  (isMultiLine
+                    ? `Slab Sale (${validation.allocations.length} lots · ${formatNumber(validation.totalSqft, 1)} sqft)`
+                    : `Slab Sale (${firstSlab.slabId})`),
+                amount: validation.totalAmount,
+                paidAmount: aggPaid,
                 paymentMethod: salePaymentMode === "Credit" ? "Credit" : "Cash",
                 cashAccountId: effectiveCashAccId,
-                stoneColor: activeAggSlab.stoneColor,
-                blockNumber: activeAggSlab.blockNumber,
-                slabId: activeAggSlab.slabId,
-                slabAllocations: [{ slabId: activeAggSlab.slabId, sqft: aggSqftNum, ratePerSqft: aggRateNum }],
-                squareFeet: aggSqftNum,
-                ratePerSqft: aggRateNum,
+                stoneColor: uniqueColors.length === 1 ? uniqueColors[0]! : firstSlab.stoneColor,
+                blockNumber: uniqueBlocks.length === 1 ? uniqueBlocks[0]! : firstSlab.blockNumber,
+                slabId: firstSlab.slabId,
+                slabAllocations: validation.allocations,
+                squareFeet: validation.totalSqft,
+                ratePerSqft: validation.weightedRatePerSqft,
                 notes: formNotes.trim() || null,
               });
+              setExtraSaleLines([]);
             } else {
               const totalSqft = dimSelections.reduce((s, d) => s + d.sqft, 0);
               recordTransaction({
@@ -716,7 +756,11 @@ export function TransactionsPage({ onNavigate }: TransactionsPageProps) {
                           <>
                             <SearchableSelect
                               label="Select Finished Stock"
-                              options={inStockSlabs.map((s) => ({
+                              options={getSelectableSlabsForSaleLine(
+                                inStockSlabs,
+                                aggSlabId,
+                                collectOtherSelectedSlabIds(aggSlabId, extraSaleLines, "line_1")
+                              ).map((s) => ({
                                 value: s.slabId,
                                 label: `${s.slabId} · ${s.stoneColor} (Blk #${s.blockNumber})`,
                                 secondary: `${formatNumber(s.availableSqft, 1)} sqft avail`,
@@ -739,6 +783,182 @@ export function TransactionsPage({ onNavigate }: TransactionsPageProps) {
                                 <label style={{ fontSize: "12px", display: "block", marginBottom: "4px" }}>Rate / Sqft (PKR)</label>
                                 <input type="number" min="1" className="erp-input" value={aggRate} onChange={(e) => setAggRate(e.target.value)} style={{ width: "100%" }} required />
                               </div>
+                            </div>
+                            {aggPreview.line1.exceedsAvailable && activeAggSlab && (
+                              <div style={{ color: "#e74c3c", fontSize: "11.5px", fontWeight: 600 }}>
+                                Entered sqft exceeds available stock ({formatNumber(activeAggSlab.availableSqft, 1)} sqft) for {activeAggSlab.slabId}.
+                              </div>
+                            )}
+
+                            {extraSaleLines.map((line, idx) => {
+                              const lineEval = aggPreview.extraLines[idx]!;
+                              const lineOptions = getSelectableSlabsForSaleLine(
+                                inStockSlabs,
+                                line.slabId,
+                                collectOtherSelectedSlabIds(aggSlabId, extraSaleLines, line.id)
+                              ).map((s) => ({
+                                value: s.slabId,
+                                label: `${s.slabId} · ${s.stoneColor} (Blk #${s.blockNumber})`,
+                                secondary: `${formatNumber(s.availableSqft, 1)} sqft avail`,
+                              }));
+                              return (
+                                <div
+                                  key={line.id}
+                                  data-testid={`extra_sale_line_${idx}`}
+                                  style={{
+                                    border: "1px solid var(--border-subtle, #333)",
+                                    borderRadius: "8px",
+                                    padding: "10px 12px",
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: "8px",
+                                  }}
+                                >
+                                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                                    <div style={{ fontSize: "12px", fontWeight: 600 }}>
+                                      Line #{idx + 2}
+                                      {lineEval.slab ? (
+                                        <span style={{ color: "var(--text-secondary)", fontWeight: 400, marginLeft: "8px" }}>
+                                          Avail: <strong className="mono">{formatNumber(lineEval.slab.availableSqft, 1)} sqft</strong>
+                                        </span>
+                                      ) : (
+                                        <span style={{ color: "var(--text-muted)", fontWeight: 400, marginLeft: "8px" }}>
+                                          Select finished stock
+                                        </span>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="btn"
+                                      data-testid={`remove_sale_line_${idx}`}
+                                      style={{ padding: "3px 8px", fontSize: "11px", color: "#e74c3c", display: "inline-flex", alignItems: "center", gap: "4px" }}
+                                      onClick={() =>
+                                        setExtraSaleLines((prev) => prev.filter((item) => item.id !== line.id))
+                                      }
+                                    >
+                                      <Trash2 size={12} /> Remove Line
+                                    </button>
+                                  </div>
+
+                                  <SearchableSelect
+                                    label="Finished Stock"
+                                    options={lineOptions}
+                                    value={line.slabId}
+                                    onChange={(id) => {
+                                      const found = inStockSlabs.find((s) => s.slabId === id);
+                                      setExtraSaleLines((prev) =>
+                                        prev.map((item) =>
+                                          item.id === line.id
+                                            ? {
+                                                ...item,
+                                                slabId: id,
+                                                rate: found ? String(found.sellingRatePerSqft ?? 220) : item.rate,
+                                              }
+                                            : item
+                                        )
+                                      );
+                                    }}
+                                    placeholder="Search finished stock..."
+                                    allowCustom={false}
+                                    testId={`sale_line_stock_${idx}`}
+                                    required
+                                  />
+
+                                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "8px", alignItems: "end" }}>
+                                    <div>
+                                      <label style={{ fontSize: "11.5px", display: "block", marginBottom: "4px" }}>
+                                        Sale Sqft {lineEval.slab ? `(Max ${formatNumber(lineEval.slab.availableSqft, 1)})` : ""}
+                                      </label>
+                                      <input
+                                        type="number"
+                                        step="0.01"
+                                        min="0.01"
+                                        max={lineEval.slab?.availableSqft}
+                                        className="erp-input"
+                                        data-testid={`sale_line_sqft_${idx}`}
+                                        value={line.sqft}
+                                        onChange={(e) =>
+                                          setExtraSaleLines((prev) =>
+                                            prev.map((item) =>
+                                              item.id === line.id ? { ...item, sqft: e.target.value } : item
+                                            )
+                                          )
+                                        }
+                                        style={{ width: "100%" }}
+                                        required
+                                      />
+                                    </div>
+                                    <div>
+                                      <label style={{ fontSize: "11.5px", display: "block", marginBottom: "4px" }}>Rate / Sqft (PKR)</label>
+                                      <input
+                                        type="number"
+                                        min="1"
+                                        className="erp-input"
+                                        data-testid={`sale_line_rate_${idx}`}
+                                        value={line.rate}
+                                        onChange={(e) =>
+                                          setExtraSaleLines((prev) =>
+                                            prev.map((item) =>
+                                              item.id === line.id ? { ...item, rate: e.target.value } : item
+                                            )
+                                          )
+                                        }
+                                        style={{ width: "100%" }}
+                                        required
+                                      />
+                                    </div>
+                                    <div
+                                      style={{
+                                        padding: "8px 10px",
+                                        borderRadius: "8px",
+                                        border: "1px solid var(--border-subtle, #333)",
+                                        fontSize: "11.5px",
+                                        display: "flex",
+                                        flexDirection: "column",
+                                        gap: "2px",
+                                      }}
+                                    >
+                                      <span style={{ color: "var(--text-secondary)" }}>Line Amount</span>
+                                      <strong className="mono" style={{ color: "var(--gold-primary)" }}>
+                                        {formatPkr(lineEval.amount)}
+                                      </strong>
+                                    </div>
+                                  </div>
+
+                                  {lineEval.exceedsAvailable && lineEval.slab && (
+                                    <div style={{ color: "#e74c3c", fontSize: "11.5px", fontWeight: 600 }}>
+                                      Entered sqft exceeds available stock ({formatNumber(lineEval.slab.availableSqft, 1)} sqft) for {lineEval.slab.slabId}.
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+
+                            <div style={{ display: "flex", justifyContent: "flex-start" }}>
+                              <button
+                                type="button"
+                                className="btn"
+                                data-testid="add_sale_line_btn"
+                                style={{ fontSize: "12px", padding: "6px 12px", display: "inline-flex", alignItems: "center", gap: "6px" }}
+                                onClick={() => {
+                                  if (!hasUnselectedStockLot(inStockSlabs, aggSlabId, extraSaleLines)) {
+                                    setFormError("All available finished stock lots are already selected.");
+                                    return;
+                                  }
+                                  setFormError(null);
+                                  setExtraSaleLines((prev) => [
+                                    ...prev,
+                                    {
+                                      id: `line_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                                      slabId: "",
+                                      sqft: "",
+                                      rate: "220",
+                                    },
+                                  ]);
+                                }}
+                              >
+                                <Plus size={14} /> + Add Line
+                              </button>
                             </div>
                           </>
                         ) : (
@@ -844,8 +1064,13 @@ export function TransactionsPage({ onNavigate }: TransactionsPageProps) {
                           </div>
                         </div>
 
-                        <div style={{ padding: "8px 12px", borderRadius: "8px", border: "1px solid var(--border-subtle, #333)", display: "flex", justifyContent: "space-between", fontSize: "12px" }}>
-                          <span>Total Slab Sale Invoice:</span>
+                        <div style={{ padding: "8px 12px", borderRadius: "8px", border: "1px solid var(--border-subtle, #333)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap", fontSize: "12px" }}>
+                          <span>
+                            Total Slab Sale Invoice
+                            {slabSaleMode === "AGGREGATE" && extraSaleLines.length > 0
+                              ? ` (${1 + extraSaleLines.length} lines · ${formatNumber(totalSlabSaleSqft, 1)} sqft)`
+                              : ""}:
+                          </span>
                           <strong className="mono" style={{ color: "var(--gold-primary)" }}>{formatPkr(totalSlabSaleAmt)}</strong>
                         </div>
                       </>

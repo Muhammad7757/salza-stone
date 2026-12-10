@@ -4,6 +4,8 @@ import { NAMED_FIRESTORE_DATABASE_ID } from "../src/config/firebase.ts";
 import {
   computeBalanceSheet,
   computeCutterLedgerSummaries,
+  computeLedgerReport,
+  computePartySummaries,
   computeTrialBalance,
 } from "../src/services/erpAccounting.ts";
 import {
@@ -30,9 +32,25 @@ import {
 } from "../src/utils/partyOptions.ts";
 import {
   loadErpModePreferences,
+  loadThemePreference,
   saveSlabProductionMode,
   saveSlabSaleMode,
+  saveThemePreference,
 } from "../src/services/erpPreferences.ts";
+import {
+  buildDefaultExpandedSettingsState,
+  filterSettingsCategories,
+  setAllSettingsExpanded,
+  SETTINGS_CATEGORIES,
+} from "../src/utils/settingsCatalog.ts";
+import { buildTransactionInvoiceHtml } from "../src/utils/erpPrint.ts";
+import {
+  collectOtherSelectedSlabIds,
+  computeMultiLineSalePreview,
+  getSelectableSlabsForSaleLine,
+  hasUnselectedStockLot,
+  validateAndBuildMultiLineSale,
+} from "../src/utils/slabSaleLines.ts";
 
 function makeBaseSnapshot() {
   return {
@@ -504,5 +522,369 @@ test("SALZA STONE Web ERP — Android Parity, Production Workflows & Aggregate S
     assert.equal(protectedSets.finishedSlabs.has("SLAB-ADJ-1"), true);
     assert.equal(protectedSets.transactions.has("TXN-CR-1"), true);
     assert.equal(protectedSets.transactions.has("TXN-ADJ-1"), true);
+  });
+
+  await t.test("PARITY 6: Print Sale Invoice HTML contains updated Taxila header info, non-overlapping QTY/WEIGHT column, and footer", () => {
+    const html = buildTransactionInvoiceHtml({
+      id: "TXN-PRINT-1",
+      date: 1733700000000,
+      dateString: "2026-12-09",
+      type: "SALE",
+      partyName: "Lahore Builders",
+      description: "Aggregate Sqft Sale",
+      amount: 180000,
+      paymentMethod: "Cash",
+      cashAccountId: "acc_bank_hbl",
+      targetCashAccountId: null,
+      stoneColor: "Ziarat White",
+      blockNumber: "BLK-AGG",
+      slabId: "BLK-AGG-001",
+      vehicleNumber: null,
+      weightTons: null,
+      ratePerTon: null,
+      squareFeet: 150,
+      ratePerSqft: 1200,
+      freightAmount: null,
+      paidAmount: 180000,
+      notes: "Dispatched morning [SLAB_ALLOC:BLK-AGG-001:150.0000]",
+      createdAt: 1733700000000,
+      isReversed: false,
+      reversalOfTxnId: null,
+      invoiceNumber: "INV-PRINT-1",
+      saleCategory: "SLAB_SALE",
+      parentInvoiceId: null,
+      paymentStatus: "PAID",
+      purchaseStatus: "FINALIZED",
+      version: 1,
+      idempotencyKey: "k_print",
+    });
+
+    assert.ok(html.includes("Plot 54-B Industrial Estate • Bhter Mor Taxila Wah Cantt | Phone: +92 300 4002117 | +92 310 8497786"));
+    assert.ok(html.includes("Email: muhammadzafarb55@gmail.com | NTN/STRN:"));
+    assert.ok(html.includes("QTY / WEIGHT"));
+    assert.ok(html.includes("150.0 Sqft"));
+    assert.ok(html.includes("Customer's Signature"));
+    assert.ok(html.includes("For SalZa Stone (Authorized Signatory)"));
+    assert.equal(html.includes("[SLAB_ALLOC:"), false);
+  });
+
+  await t.test("PARITY 7: Single-line and + Add Line multi-line finished stock sales validate, deduct stock, post COGS & customer ledger", () => {
+    let snap = makeBaseSnapshot();
+
+    // Seed two distinct finished stock lots via production workflow
+    snap = applyTransactionMutation(snap, {
+      type: "PURCHASE",
+      partyName: "Ziarat Quarry Co",
+      description: "Purchase BLK-ML-1",
+      amount: 100000,
+      paidAmount: 100000,
+      paymentMethod: "Cash",
+      cashAccountId: "acc_cash_muhammad",
+      blockNumber: "BLK-ML-1",
+      weightTons: 10,
+      ratePerTon: 10000,
+      freightAmount: 0,
+      purchaseStatus: "FINALIZED",
+      stoneColor: "Ziarat White",
+    });
+    const d1 = applyDispatchBlockForCutting(snap, {
+      blockNumber: "BLK-ML-1",
+      cutterName: "Alps Saw Mill",
+      dispatchWeightTons: 10,
+      cuttingRatePerTon: 2000,
+      paidNowAmount: 20000,
+      cashAccountId: "acc_cash_muhammad",
+    });
+    assert.ok(d1);
+    snap = d1.snapshot;
+    // Production Cost = 120,000 across 200 sqft => costPerSqft = 600
+    const p1 = applyMultiLotCuttingCompletion(snap, {
+      recordId: d1.cuttingRecord.id,
+      blockNumber: "BLK-ML-1",
+      aggregateLot: { totalPieces: 10, producedSqft: 200, estimatedSellingRate: 1200 },
+      isPartial: false,
+    });
+    assert.ok(p1);
+    snap = p1.snapshot;
+
+    snap = applyTransactionMutation(snap, {
+      type: "PURCHASE",
+      partyName: "Ziarat Quarry Co",
+      description: "Purchase BLK-ML-2",
+      amount: 90000,
+      paidAmount: 90000,
+      paymentMethod: "Cash",
+      cashAccountId: "acc_cash_muhammad",
+      blockNumber: "BLK-ML-2",
+      weightTons: 10,
+      ratePerTon: 9000,
+      freightAmount: 0,
+      purchaseStatus: "FINALIZED",
+      stoneColor: "Black Gold",
+    });
+    const d2 = applyDispatchBlockForCutting(snap, {
+      blockNumber: "BLK-ML-2",
+      cutterName: "Alps Saw Mill",
+      dispatchWeightTons: 10,
+      cuttingRatePerTon: 1000,
+      paidNowAmount: 10000,
+      cashAccountId: "acc_cash_muhammad",
+    });
+    assert.ok(d2);
+    snap = d2.snapshot;
+    // Production Cost = 100,000 across 125 sqft => costPerSqft = 800
+    const p2 = applyMultiLotCuttingCompletion(snap, {
+      recordId: d2.cuttingRecord.id,
+      blockNumber: "BLK-ML-2",
+      aggregateLot: { totalPieces: 8, producedSqft: 125, estimatedSellingRate: 1500 },
+      isPartial: false,
+    });
+    assert.ok(p2);
+    snap = p2.snapshot;
+
+    const lot1 = snap.finishedSlabs.find((s) => s.blockNumber === "BLK-ML-1");
+    const lot2 = snap.finishedSlabs.find((s) => s.blockNumber === "BLK-ML-2");
+    assert.ok(lot1 && lot2);
+
+    // 1. Single-line sale (no extra lines) preserves exact single-stock behavior
+    const singleValidation = validateAndBuildMultiLineSale({
+      primarySlabId: lot1.slabId,
+      primarySqft: "40",
+      primaryRate: "1200",
+      extraLines: [],
+      inStockSlabs: snap.finishedSlabs,
+    });
+    assert.equal(singleValidation.ok, true);
+    if (!singleValidation.ok) return;
+    assert.equal(singleValidation.totalSqft, 40);
+    assert.equal(singleValidation.totalAmount, 48000);
+    assert.equal(singleValidation.totalCogs, 24000);
+    assert.equal(singleValidation.allocations.length, 1);
+
+    snap = applyTransactionMutation(snap, {
+      type: "SALE",
+      saleCategory: "SLAB_SALE",
+      partyName: "Lahore Builders",
+      description: `Slab Sale (${lot1.slabId})`,
+      amount: singleValidation.totalAmount,
+      paidAmount: 48000,
+      paymentMethod: "Cash",
+      cashAccountId: "acc_bank_hbl",
+      stoneColor: lot1.stoneColor,
+      blockNumber: lot1.blockNumber,
+      slabId: lot1.slabId,
+      slabAllocations: singleValidation.allocations,
+      squareFeet: singleValidation.totalSqft,
+      ratePerSqft: singleValidation.weightedRatePerSqft,
+    });
+    assert.equal(snap.finishedSlabs.find((s) => s.slabId === lot1.slabId)?.availableSqft, 160);
+    assertJournalBalanced(snap, "Single-Line Slab Sale");
+
+    // 2. Duplicate & excessive stock guards on multi-line helpers
+    const duplicateCheck = validateAndBuildMultiLineSale({
+      primarySlabId: lot1.slabId,
+      primarySqft: "20",
+      primaryRate: "1200",
+      extraLines: [{ id: "extra_1", slabId: lot1.slabId, sqft: "10", rate: "1200" }],
+      inStockSlabs: snap.finishedSlabs,
+    });
+    assert.equal(duplicateCheck.ok, false);
+    if (!duplicateCheck.ok) {
+      assert.ok(duplicateCheck.error.includes("Duplicate stock lot"));
+    }
+
+    const excessiveCheck = validateAndBuildMultiLineSale({
+      primarySlabId: lot1.slabId,
+      primarySqft: "20",
+      primaryRate: "1200",
+      extraLines: [{ id: "extra_1", slabId: lot2.slabId, sqft: "200", rate: "1500" }],
+      inStockSlabs: snap.finishedSlabs,
+    });
+    assert.equal(excessiveCheck.ok, false);
+    if (!excessiveCheck.ok) {
+      assert.ok(excessiveCheck.error.includes("exceeds available stock"));
+    }
+
+    // Selector exclusion prevents choosing already-selected lots or adding past stock count
+    const extraLine = [{ id: "extra_1", slabId: lot2.slabId, sqft: "25", rate: "1500" }];
+    const selectableForLine2 = getSelectableSlabsForSaleLine(
+      snap.finishedSlabs,
+      lot2.slabId,
+      collectOtherSelectedSlabIds(lot1.slabId, extraLine, "extra_1")
+    );
+    assert.deepEqual(selectableForLine2.map((s) => s.slabId), [lot2.slabId]);
+    assert.equal(hasUnselectedStockLot(snap.finishedSlabs, lot1.slabId, extraLine), false);
+
+    // 3. Multi-line sale (+ Add Line): Lot 1 (60 sqft @ 1,250 = 75,000) + Lot 2 (25 sqft @ 1,500 = 37,500)
+    // Grand Total = 112,500 (85 sqft); Partial payment 50,000 cash + 62,500 customer receivable
+    const multiPreview = computeMultiLineSalePreview({
+      primarySlabId: lot1.slabId,
+      primarySqft: "60",
+      primaryRate: "1250",
+      extraLines: extraLine,
+      inStockSlabs: snap.finishedSlabs,
+    });
+    assert.equal(multiPreview.line1.amount, 75000);
+    assert.equal(multiPreview.extraLines[0]?.amount, 37500);
+    assert.equal(multiPreview.totalSqft, 85);
+    assert.equal(multiPreview.totalAmount, 112500);
+    assert.equal(multiPreview.totalCogs, 60 * 600 + 25 * 800); // 36,000 + 20,000 = 56,000
+
+    const multiValidation = validateAndBuildMultiLineSale({
+      primarySlabId: lot1.slabId,
+      primarySqft: "60",
+      primaryRate: "1250",
+      extraLines: extraLine,
+      inStockSlabs: snap.finishedSlabs,
+    });
+    assert.equal(multiValidation.ok, true);
+    if (!multiValidation.ok) return;
+
+    snap = applyTransactionMutation(snap, {
+      type: "SALE",
+      saleCategory: "SLAB_SALE",
+      partyName: "Lahore Builders",
+      description: `Aggregate Slab Sale (2 lots · 85.0 sqft)`,
+      amount: multiValidation.totalAmount,
+      paidAmount: 50000,
+      paymentMethod: "Cash",
+      cashAccountId: "acc_bank_hbl",
+      stoneColor: lot1.stoneColor,
+      blockNumber: lot1.blockNumber,
+      slabId: lot1.slabId,
+      slabAllocations: multiValidation.allocations,
+      squareFeet: multiValidation.totalSqft,
+      ratePerSqft: multiValidation.weightedRatePerSqft,
+    });
+
+    const multiTxn = snap.transactions[0];
+    assert.ok(multiTxn.notes?.includes(lot1.slabId) && multiTxn.notes?.includes(lot2.slabId));
+    assert.equal(snap.finishedSlabs.find((s) => s.slabId === lot1.slabId)?.availableSqft, 100);
+    assert.equal(snap.finishedSlabs.find((s) => s.slabId === lot2.slabId)?.availableSqft, 100);
+    assert.equal(snap.finishedSlabs.find((s) => s.slabId === lot1.slabId)?.soldSqft, 100);
+    assert.equal(snap.finishedSlabs.find((s) => s.slabId === lot2.slabId)?.soldSqft, 25);
+
+    // Customer Receivable & Ledger reflects the unpaid Rs. 62,500
+    const custSummary = computePartySummaries(snap.accounts, snap.transactions, snap.journalLines)
+      .find((p) => p.partyName === "Lahore Builders");
+    assert.ok(custSummary);
+    assert.equal(custSummary.netBalance, 62500);
+    const custLedger = computeLedgerReport(
+      custSummary.accountId,
+      snap.accounts,
+      snap.journalEntries,
+      snap.journalLines
+    );
+    assert.equal(custLedger.closingBalance, 62500);
+    assertJournalBalanced(snap, "Multi-Line Slab Sale");
+
+    // Reversal restores BOTH stock lots and clears customer receivable balance back to 0
+    snap = applyTransactionReversal(snap, multiTxn.id);
+    assert.equal(snap.finishedSlabs.find((s) => s.slabId === lot1.slabId)?.availableSqft, 160);
+    assert.equal(snap.finishedSlabs.find((s) => s.slabId === lot2.slabId)?.availableSqft, 125);
+    assert.equal(snap.finishedSlabs.find((s) => s.slabId === lot2.slabId)?.status, "IN_STOCK");
+    const custAfterRev = computeLedgerReport(
+      custSummary.accountId,
+      snap.accounts,
+      snap.journalEntries,
+      snap.journalLines
+    );
+    assert.equal(custAfterRev.closingBalance, 0);
+    assertJournalBalanced(snap, "Multi-Line Slab Sale Reversal");
+  });
+
+  await t.test("PARITY 8: Settings categories, search filter, expand/collapse state & persistent theme preference", () => {
+    // 1. All 5 required categories are defined with sensible default open states
+    assert.deepEqual(
+      SETTINGS_CATEGORIES.map((c) => c.id),
+      ["workflows", "appearance", "account_sync", "migration", "diagnostics"]
+    );
+    const defaults = buildDefaultExpandedSettingsState();
+    assert.equal(defaults.workflows, true);
+    assert.equal(defaults.appearance, true);
+    assert.equal(defaults.account_sync, false);
+    assert.equal(defaults.migration, false);
+    assert.equal(defaults.diagnostics, false);
+
+    // 2. Expand All / Collapse All
+    const expandedAll = setAllSettingsExpanded(true);
+    const collapsedAll = setAllSettingsExpanded(false);
+    assert.equal(Object.values(expandedAll).every(Boolean), true);
+    assert.equal(Object.values(collapsedAll).every((v) => v === false), true);
+
+    // 3. Search filtering across titles, keywords & extra diagnostic metadata
+    assert.equal(filterSettingsCategories("").length, 5);
+    assert.deepEqual(
+      filterSettingsCategories("aggregate").map((c) => c.id),
+      ["workflows"]
+    );
+    assert.deepEqual(
+      filterSettingsCategories("light theme").map((c) => c.id),
+      ["appearance"]
+    );
+    assert.deepEqual(
+      filterSettingsCategories("retry pending").map((c) => c.id),
+      ["account_sync"]
+    );
+    assert.deepEqual(
+      filterSettingsCategories("sha256").map((c) => c.id),
+      ["migration"]
+    );
+    assert.deepEqual(
+      filterSettingsCategories("vite_firebase_api_key").map((c) => c.id),
+      ["diagnostics"]
+    );
+    assert.deepEqual(
+      filterSettingsCategories("custom_db_hit", { diagnostics: "custom_db_hit" }).map((c) => c.id),
+      ["diagnostics"]
+    );
+    assert.equal(filterSettingsCategories("nonexistent_xyz_setting").length, 0);
+
+    // 4. Persistent theme & workflow mode preferences in browser localStorage
+    const store = new Map();
+    const prevWindow = globalThis.window;
+    const prevCustomEvent = globalThis.CustomEvent;
+    try {
+      globalThis.CustomEvent = class MockCustomEvent {
+        constructor(type) {
+          this.type = type;
+        }
+      };
+      globalThis.window = {
+        localStorage: {
+          getItem: (k) => (store.has(k) ? store.get(k) : null),
+          setItem: (k, v) => {
+            store.set(k, String(v));
+          },
+        },
+        dispatchEvent: () => true,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+
+      assert.equal(loadThemePreference(), "dark");
+      assert.equal(saveThemePreference("light"), "light");
+      assert.equal(loadThemePreference(), "light");
+      assert.equal(saveThemePreference("dark"), "dark");
+      assert.equal(loadThemePreference(), "dark");
+
+      assert.equal(saveSlabProductionMode("AGGREGATE").slabProductionMode, "AGGREGATE");
+      assert.equal(saveSlabSaleMode("AGGREGATE").slabSaleMode, "AGGREGATE");
+      assert.deepEqual(loadErpModePreferences(), {
+        slabProductionMode: "AGGREGATE",
+        slabSaleMode: "AGGREGATE",
+      });
+    } finally {
+      if (prevWindow === undefined) {
+        delete globalThis.window;
+      } else {
+        globalThis.window = prevWindow;
+      }
+      if (prevCustomEvent === undefined) {
+        delete globalThis.CustomEvent;
+      } else {
+        globalThis.CustomEvent = prevCustomEvent;
+      }
+    }
   });
 });

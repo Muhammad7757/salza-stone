@@ -4,6 +4,11 @@ import { AuthProvider, useAuth } from "./context/AuthContext";
 import { ErpDataProvider } from "./context/ErpDataContext";
 import { firebaseProjectMetadata } from "./config/firebase";
 import { getModuleById } from "./data/erpModules";
+import {
+  loadThemePreference,
+  saveThemePreference,
+  subscribeThemePreference,
+} from "./services/erpPreferences";
 import { isAuthorizationVerified } from "./services/firestoreReadRepository";
 import { isEmulatorEnvironment } from "./services/firestoreSyncService";
 import { Sidebar } from "./components/Sidebar";
@@ -16,12 +21,22 @@ function ErpWorkspaceApp() {
   const { authStatus, authorization } = useAuth();
   const [hasEnteredShell, setHasEnteredShell] = useState(false);
   const [activeRoute, setActiveRoute] = useState<ErpRouteId>("dashboard");
-  const [theme, setTheme] = useState<ErpThemeMode>("dark");
+  const [theme, setTheme] = useState<ErpThemeMode>(() => loadThemePreference());
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    return subscribeThemePreference((nextTheme) => {
+      setTheme(nextTheme);
+    });
+  }, []);
+
+  const handleSelectTheme = (nextTheme: ErpThemeMode) => {
+    setTheme(saveThemePreference(nextTheme));
+  };
 
   if (!hasEnteredShell && authStatus !== "authenticated") {
     return (
@@ -51,7 +66,7 @@ function ErpWorkspaceApp() {
         <TopHeader
           activeModule={activeModule}
           theme={theme}
-          onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+          onToggleTheme={() => handleSelectTheme(theme === "dark" ? "light" : "dark")}
           onOpenMobileMenu={() => setIsMobileMenuOpen(true)}
           onNavigate={setActiveRoute}
         />
@@ -105,7 +120,12 @@ function ErpWorkspaceApp() {
         </div>
 
         <main className="erp-content">
-          <ModuleWorkspacePage route={activeRoute} onNavigate={setActiveRoute} />
+          <ModuleWorkspacePage
+            route={activeRoute}
+            onNavigate={setActiveRoute}
+            theme={theme}
+            onSelectTheme={handleSelectTheme}
+          />
         </main>
       </div>
     </div>

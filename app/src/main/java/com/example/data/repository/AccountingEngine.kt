@@ -2859,16 +2859,34 @@ class AccountingEngine(
         val body = match.groupValues.getOrNull(1)?.trim().orEmpty()
         if (body.isBlank()) return emptyMap()
         val result = linkedMapOf<String, Pair<Double, Int>>()
-        for (token in body.split("|")) {
+        val tokens = if (body.contains('|') || body.contains('=')) {
+            body.split("|")
+        } else {
+            body.split(",")
+        }
+        for (rawToken in tokens) {
+            val token = rawToken.trim()
+            if (token.isBlank()) continue
             val eqIdx = token.lastIndexOf('=')
-            if (eqIdx <= 0) continue
-            val slabKey = token.substring(0, eqIdx).trim()
-            val metrics = token.substring(eqIdx + 1).trim()
-            val parts = metrics.split(":")
-            val sqft = parts.getOrNull(0)?.toDoubleOrNull() ?: continue
-            val pieces = parts.getOrNull(1)?.toIntOrNull() ?: 0
-            if (slabKey.isNotBlank()) {
-                result[slabKey] = sqft to pieces
+            if (eqIdx > 0) {
+                val slabKey = token.substring(0, eqIdx).trim()
+                val metrics = token.substring(eqIdx + 1).trim()
+                val parts = metrics.split(":")
+                val sqft = parts.getOrNull(0)?.toDoubleOrNull() ?: continue
+                val pieces = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                if (slabKey.isNotBlank() && sqft > 0.0) {
+                    val prev = result[slabKey]
+                    result[slabKey] = ((prev?.first ?: 0.0) + sqft) to ((prev?.second ?: 0) + pieces)
+                }
+            } else {
+                val colonIdx = token.lastIndexOf(':')
+                if (colonIdx <= 0) continue
+                val slabKey = token.substring(0, colonIdx).trim()
+                val sqft = token.substring(colonIdx + 1).trim().toDoubleOrNull() ?: continue
+                if (slabKey.isNotBlank() && sqft > 0.0) {
+                    val prev = result[slabKey]
+                    result[slabKey] = ((prev?.first ?: 0.0) + sqft) to (prev?.second ?: 0)
+                }
             }
         }
         return result
@@ -3057,12 +3075,18 @@ class AccountingEngine(
         }
 
         // FINISHED SLAB SALE validation & planning
-        val requestedIds = txn.slabId
+        val rawRequestedIds = txn.slabId
             ?.split(",")
             ?.map { it.trim() }
             ?.filter { it.isNotBlank() }
-            ?.distinct()
             .orEmpty()
+        val explicitNotesAllocations = decodeSlabAllocTag(txn.notes)
+        if (explicitNotesAllocations.isNotEmpty() &&
+            rawRequestedIds.size != rawRequestedIds.distinctBy { it.uppercase(Locale.US) }.size
+        ) {
+            throw IllegalStateException("Duplicate stock lot selected in sale voucher. Each line must select a distinct lot.")
+        }
+        val requestedIds = rawRequestedIds.distinct()
 
         if (txn.saleCategory == "SLAB_SALE" && requestedIds.isEmpty()) {
             throw IllegalStateException("Please select at least one finished slab from inventory.")
@@ -3109,34 +3133,81 @@ class AccountingEngine(
             )
         }
 
+        val normalizedExplicitAllocById = linkedMapOf<String, Double>()
+        if (explicitNotesAllocations.isNotEmpty()) {
+            for ((allocKey, pair) in explicitNotesAllocations) {
+                val matchedSlab = resolvedNewSlabs.firstOrNull {
+                    it.slabId.trim().equals(allocKey.trim(), ignoreCase = true)
+                }
+                if (matchedSlab != null) {
+                    normalizedExplicitAllocById[matchedSlab.slabId] =
+                        (normalizedExplicitAllocById[matchedSlab.slabId] ?: 0.0) + pair.first
+                }
+            }
+        }
+        val useExplicitPerLotPlan = normalizedExplicitAllocById.isNotEmpty() &&
+            normalizedExplicitAllocById.size == resolvedNewSlabs.size
+
         val totalBaseAvailable = resolvedNewSlabs.sumOf { baseAvailById[it.slabId] ?: 0.0 }
-        val targetTotalSqft = when (val req = txn.squareFeet) {
-            null -> totalBaseAvailable
+        val targetTotalSqft = when {
+            useExplicitPerLotPlan -> normalizedExplicitAllocById.values.sum()
+            txn.squareFeet == null -> totalBaseAvailable
             else -> {
-                if (req <= 0.001) {
+                if (txn.squareFeet <= 0.001) {
                     throw IllegalStateException("Sold square feet must be greater than zero.")
                 }
-                req
+                txn.squareFeet
             }
         }
 
-        if (targetTotalSqft > totalBaseAvailable + 0.01) {
+        if (useExplicitPerLotPlan) {
+            for (s in resolvedNewSlabs) {
+                val reqForLot = normalizedExplicitAllocById[s.slabId] ?: 0.0
+                if (reqForLot <= 0.001) {
+                    throw IllegalStateException("Sold square feet for slab #${s.slabId} must be greater than zero.")
+                }
+                val availForLot = baseAvailById[s.slabId] ?: 0.0
+                if (reqForLot > availForLot + 0.01) {
+                    throw IllegalStateException(
+                        "Insufficient finished slab stock for ${s.slabId}: requested ${String.format(Locale.US, "%.2f", reqForLot)} sqft, but only ${String.format(Locale.US, "%.2f", availForLot)} sqft available."
+                    )
+                }
+            }
+        } else if (targetTotalSqft > totalBaseAvailable + 0.01) {
             throw IllegalStateException(
                 "Insufficient finished slab stock: requested ${String.format(Locale.US, "%.2f", targetTotalSqft)} sqft, but only ${String.format(Locale.US, "%.2f", totalBaseAvailable)} sqft available."
             )
         }
 
         val oldTotalAllocated = oldSlabAllocations.values.sumOf { it.first }
+        val perLotMatchesOld = if (useExplicitPerLotPlan) {
+            resolvedNewSlabs.all { s ->
+                val oldLot = oldSlabAllocations[s.slabId]?.first ?: -1.0
+                val newLot = normalizedExplicitAllocById[s.slabId] ?: -2.0
+                kotlin.math.abs(oldLot - newLot) < 0.001
+            }
+        } else true
         val sameSlabSetAndQty = existingTxn != null &&
             !existingTxn.isReversed &&
             oldSlabAllocations.isNotEmpty() &&
             resolvedNewSlabs.map { it.slabId } == oldSlabAllocations.keys.toList() &&
-            kotlin.math.abs(targetTotalSqft - oldTotalAllocated) < 0.001
+            kotlin.math.abs(targetTotalSqft - oldTotalAllocated) < 0.001 &&
+            perLotMatchesOld
 
         val newAllocations = if (sameSlabSetAndQty) {
             resolvedNewSlabs.map { s ->
                 val (oldSqft, oldPieces) = oldSlabAllocations[s.slabId]!!
                 SlabSaleAllocation(s, oldSqft, oldPieces)
+            }
+        } else if (useExplicitPerLotPlan) {
+            resolvedNewSlabs.mapNotNull { s ->
+                val take = (normalizedExplicitAllocById[s.slabId] ?: 0.0).coerceAtLeast(0.0)
+                if (take <= 0.0001) return@mapNotNull null
+                val bAvail = baseAvailById[s.slabId] ?: 0.0
+                val bPieces = basePiecesById[s.slabId] ?: s.quantityPieces
+                val newAvail = (bAvail - take).coerceAtLeast(0.0)
+                val (_, deductedPieces) = computeRemainingPieces(s, bAvail, bPieces, newAvail)
+                SlabSaleAllocation(s, take, deductedPieces)
             }
         } else {
             var remaining = targetTotalSqft

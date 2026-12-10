@@ -229,16 +229,16 @@ export const ERP_MODULES: readonly ErpModuleDescriptor[] = [
     group: "SYSTEM & ACCESS",
     androidSource: "SalzaViewModel (Preferences) + CloudSyncManager (Readiness)",
     description:
-      "Workspace environment inspection, Spark Free Plan boundaries, named Firestore DB verification, and Phase 3C authentication diagnostics.",
+      "Categorized workflow modes, theme preferences, account & sync queue health, historical backup migration, and Firebase diagnostics.",
     firestoreCollections: ["organizations"],
     plannedCapabilities: [
-      "Firebase Project & Named Firestore Database binding verification",
-      "Spark (Free) plan guardrail verification (no Blaze / no Cloud Functions)",
-      "Organization membership & role claims status inspection (read-only)",
-      "Desktop theme preference (SalZa Obsidian Dark / Business Light)",
+      "Production & Sales workflow modes (Dimension / Aggregate Sqft)",
+      "Persistent Dark / Light theme preference & workspace shortcuts",
+      "Account role access & two-way cloud sync queue diagnostics with Retry",
+      "Root Owner Android backup validation & Advanced Firebase diagnostics",
     ],
     tableColumns: ["Configuration Key", "Configured Value", "Verification State"],
-    disabledActions: ["Enable Live Cloud Sync (Locked in Phase 3C-2)"],
+    disabledActions: ["Historical Migration Overwrites (Protected by Zero-Conflict Guard)"],
   },
   {
     id: "auth",

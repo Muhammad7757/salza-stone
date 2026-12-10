@@ -337,7 +337,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                       ["accounts_ledgers", "Accounts & Ledgers"],
                       ["customers_suppliers", "Customers & Suppliers"],
                       ["reports", "Financial Reports"],
-                      ["settings", "Firebase & Spark Settings"],
+                      ["settings", "Settings & Workflows"],
                     ] as const
                   ).map(([routeId, title]) => (
                     <button

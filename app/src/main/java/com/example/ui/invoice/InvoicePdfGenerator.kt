@@ -63,7 +63,102 @@ object InvoicePdfGenerator {
         return invoiceFile
     }
 
-    private fun drawInvoiceCanvas(
+    internal fun measureTextSafe(text: String, paint: Paint): Float {
+        if (text.isEmpty()) return 0f
+        val measured = paint.measureText(text)
+        val glyphSample = paint.measureText("W")
+        if (measured > 0f && glyphSample >= paint.textSize * 0.35f) {
+            return measured
+        }
+        return text.length * paint.textSize * 0.54f
+    }
+
+    private fun wrapText(text: String, paint: Paint, maxWidth: Float, maxLines: Int = 3): List<String> {
+        val cleaned = text.trim().ifBlank { "-" }
+        val paragraphs = cleaned.split("\n")
+        val lines = mutableListOf<String>()
+        for (para in paragraphs) {
+            val words = para.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (words.isEmpty()) continue
+            var current = ""
+            for (word in words) {
+                val candidate = if (current.isEmpty()) word else "$current $word"
+                if (measureTextSafe(candidate, paint) <= maxWidth) {
+                    current = candidate
+                } else {
+                    if (current.isNotEmpty()) {
+                        lines.add(current)
+                        current = ""
+                        if (lines.size >= maxLines) break
+                    }
+                    if (measureTextSafe(word, paint) <= maxWidth) {
+                        current = word
+                    } else {
+                        // Break long token (e.g. long Slab ID / Block ID) cleanly by character
+                        var remaining = word
+                        while (remaining.isNotEmpty() && lines.size < maxLines) {
+                            var cut = remaining.length
+                            while (cut > 1 && measureTextSafe(remaining.substring(0, cut), paint) > maxWidth) {
+                                cut--
+                            }
+                            val chunk = remaining.substring(0, cut)
+                            remaining = remaining.substring(cut)
+                            if (remaining.isEmpty()) {
+                                current = chunk
+                            } else {
+                                lines.add(chunk)
+                            }
+                        }
+                    }
+                }
+                if (lines.size >= maxLines) break
+            }
+            if (current.isNotEmpty() && lines.size < maxLines) {
+                lines.add(current)
+            }
+            if (lines.size >= maxLines) break
+        }
+        return if (lines.isEmpty()) listOf("-") else lines.take(maxLines)
+    }
+
+    private fun drawRightAlignedFit(canvas: Canvas, text: String, rightX: Float, y: Float, paint: Paint, maxWidth: Float) {
+        val originalSize = paint.textSize
+        while (paint.textSize > 6.0f && measureTextSafe(text, paint) > maxWidth) {
+            paint.textSize -= 0.4f
+        }
+        canvas.drawText(text, rightX - measureTextSafe(text, paint), y, paint)
+        paint.textSize = originalSize
+    }
+
+    private fun cleanRemarksText(notes: String?): String {
+        val stripped = notes
+            ?.replace(Regex("""\[SLAB_ALLOC:[^\]]*]"""), "")
+            ?.trim()
+            .orEmpty()
+        return stripped.ifBlank {
+            "Goods sold/purchased in sound condition. Subject to SalZa Stone standard trade terms."
+        }
+    }
+
+    private fun resolveEffectiveSqft(txn: TransactionEntity): Double? {
+        if (txn.squareFeet != null && txn.squareFeet > 0.0) return txn.squareFeet
+        val notes = txn.notes ?: return null
+        val match = Regex("""\[SLAB_ALLOC:([^\]]+)]""").find(notes) ?: return null
+        val body = match.groupValues[1].trim()
+        if (body.isBlank()) return null
+        val tokens = if (body.contains('|') || body.contains('=')) body.split("|") else body.split(",")
+        val sum = tokens.mapNotNull { part ->
+            val trimmed = part.trim()
+            if (trimmed.contains('=')) {
+                trimmed.substringAfter("=").substringBefore(":").trim().toDoubleOrNull()
+            } else {
+                trimmed.substringAfterLast(":", "").trim().toDoubleOrNull()
+            }
+        }.filter { it > 0.0 }.sum()
+        return if (sum > 0.0) sum else null
+    }
+
+    internal fun drawInvoiceCanvas(
         canvas: Canvas,
         txn: TransactionEntity,
         payments: List<TransactionEntity>,
@@ -86,17 +181,17 @@ object InvoicePdfGenerator {
         paint.color = Color.rgb(212, 175, 55)
         paint.textSize = 24f
         paint.typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
-        canvas.drawText("SALZA STONE", 36f, 42f, paint)
+        canvas.drawText("SALZA STONE", 36f, 40f, paint)
 
         paint.color = Color.WHITE
-        paint.textSize = 9.5f
+        paint.textSize = 9.0f
         paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-        canvas.drawText("PREMIUM MARBLE & GRANITE • QUARRY MINING & GANG SAW MILLS", 36f, 60f, paint)
+        canvas.drawText("PREMIUM MARBLE & GRANITE • QUARRY MINING & GANG SAW MILLS", 36f, 58f, paint)
 
-        paint.color = Color.rgb(200, 200, 205)
-        paint.textSize = 8.5f
-        canvas.drawText("Plot 12-B Industrial Estate • Quarry Highway Zone | Phone: +92 300 1234567", 36f, 76f, paint)
-        canvas.drawText("Email: salzastone.sales@gmail.com | NTN/STRN: 8941203-7", 36f, 90f, paint)
+        paint.color = Color.rgb(205, 208, 214)
+        paint.textSize = 7.0f
+        canvas.drawText("Plot 54-B Industrial Estate • Bhter Mor Taxila Wah Cantt | Phone: +92 300 4002117 | +92 310 8497786", 36f, 75f, paint)
+        canvas.drawText("Email: muhammadzafarb55@gmail.com | NTN/STRN:", 36f, 90f, paint)
 
         // Right side Banner Title
         val isSale = txn.type == TransactionType.SALE.name
@@ -104,23 +199,23 @@ object InvoicePdfGenerator {
         val bannerTitle = if (isSale) "TAX INVOICE / SALE BILL" else if (isPurchase) "PURCHASE VOUCHER" else "COMMERCIAL VOUCHER"
 
         paint.color = Color.rgb(212, 175, 55)
-        paint.textSize = 14f
+        paint.textSize = 13.5f
         paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         val titleWidth = paint.measureText(bannerTitle)
-        canvas.drawText(bannerTitle, PAGE_WIDTH - 36f - titleWidth, 44f, paint)
+        canvas.drawText(bannerTitle, PAGE_WIDTH - 36f - titleWidth, 42f, paint)
 
         val invNumber = txn.invoiceNumber ?: txn.id
         paint.color = Color.WHITE
-        paint.textSize = 10f
+        paint.textSize = 9.5f
         paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
         val invText = "Invoice No: $invNumber"
-        canvas.drawText(invText, PAGE_WIDTH - 36f - paint.measureText(invText), 64f, paint)
+        canvas.drawText(invText, PAGE_WIDTH - 36f - paint.measureText(invText), 62f, paint)
 
         val dateText = "Date: ${txn.dateString}"
-        canvas.drawText(dateText, PAGE_WIDTH - 36f - paint.measureText(dateText), 80f, paint)
+        canvas.drawText(dateText, PAGE_WIDTH - 36f - paint.measureText(dateText), 78f, paint)
 
         // Meta Cards Section
-        var y = 126f
+        var y = 124f
 
         // Customer / Supplier Box
         paint.color = Color.WHITE
@@ -141,7 +236,8 @@ object InvoicePdfGenerator {
         paint.color = Color.rgb(20, 24, 32)
         paint.textSize = 12f
         paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        canvas.drawText(txn.partyName?.ifBlank { "Cash Walk-in Party" } ?: "Cash Walk-in Party", 46f, y + 34f, paint)
+        val partyTitle = txn.partyName?.ifBlank { "Cash Walk-in Party" } ?: "Cash Walk-in Party"
+        canvas.drawText(wrapText(partyTitle, paint, 262f, maxLines = 1).first(), 46f, y + 34f, paint)
 
         paint.color = Color.rgb(90, 95, 105)
         paint.textSize = 9f
@@ -192,7 +288,7 @@ object InvoicePdfGenerator {
         }
 
         paint.color = badgeBg
-        val badgeRect = RectF(346f, y + 24f, 450f, y + 42f)
+        val badgeRect = RectF(346f, y + 24f, 456f, y + 42f)
         canvas.drawRoundRect(badgeRect, 4f, 4f, paint)
 
         paint.color = badgeFg
@@ -206,39 +302,43 @@ object InvoicePdfGenerator {
         canvas.drawText("Balance Due: Rs. " + String.format(Locale.US, "%,.0f", outstanding), 346f, y + 56f, paint)
         canvas.drawText("Total Invoiced: Rs. " + String.format(Locale.US, "%,.0f", txn.amount), 346f, y + 68f, paint)
 
-        // Itemized Table
-        y += 92f
+        // Itemized Table (x = 36f .. 559f -> 523pt total width)
+        // Strict non-overlapping column bands:
+        // SR#        : 36..60
+        // DESCRIPTION: 60..182  (text width <= 114)
+        // VARIETY    : 182..252 (text width <= 62)
+        // REF/BLOCK  : 252..340 (text width <= 80)
+        // QTY/WEIGHT : 340..424 (right-aligned at 419, max 74)
+        // RATE (RS.) : 424..486 (right-aligned at 481, max 53)
+        // AMOUNT     : 486..559 (right-aligned at 553, max 62)
+        y += 90f
+
+        val colSrLeft = 42f
+        val colDescLeft = 64f
+        val colVarietyLeft = 186f
+        val colRefLeft = 256f
+        val colQtyRight = 419f
+        val colRateRight = 481f
+        val colAmtRight = 553f
 
         // Table Header
         paint.color = Color.rgb(35, 40, 50)
         canvas.drawRect(36f, y, PAGE_WIDTH - 36f, y + 24f, paint)
 
         paint.color = Color.WHITE
-        paint.textSize = 9f
+        paint.textSize = 8.0f
         paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        canvas.drawText("SR#", 46f, y + 16f, paint)
-        canvas.drawText("ITEM DESCRIPTION", 74f, y + 16f, paint)
-        canvas.drawText("STONE VARIETY", 220f, y + 16f, paint)
-        canvas.drawText("REF / BLOCK", 310f, y + 16f, paint)
-        canvas.drawText("QTY / WEIGHT", 380f, y + 16f, paint)
-        canvas.drawText("RATE (RS.)", 450f, y + 16f, paint)
-        canvas.drawText("AMOUNT (RS.)", 505f, y + 16f, paint)
+        canvas.drawText("SR#", colSrLeft, y + 15.5f, paint)
+        canvas.drawText("ITEM DESCRIPTION", colDescLeft, y + 15.5f, paint)
+        canvas.drawText("VARIETY", colVarietyLeft, y + 15.5f, paint)
+        canvas.drawText("REF / BLOCK", colRefLeft, y + 15.5f, paint)
+        drawRightAlignedFit(canvas, "QTY / WEIGHT", colQtyRight, y + 15.5f, paint, 74f)
+        drawRightAlignedFit(canvas, "RATE (RS.)", colRateRight, y + 15.5f, paint, 53f)
+        drawRightAlignedFit(canvas, "AMOUNT (RS.)", colAmtRight, y + 15.5f, paint, 64f)
 
         y += 24f
 
-        // Table Row 1: Primary Item
-        paint.color = Color.WHITE
-        canvas.drawRect(36f, y, PAGE_WIDTH - 36f, y + 32f, paint)
-        paint.style = Paint.Style.STROKE
-        paint.color = Color.rgb(230, 232, 238)
-        canvas.drawRect(36f, y, PAGE_WIDTH - 36f, y + 32f, paint)
-        paint.style = Paint.Style.FILL
-
-        paint.color = Color.rgb(40, 45, 55)
-        paint.textSize = 9f
-        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-        canvas.drawText("1", 46f, y + 19f, paint)
-
+        // Table Row 1: Primary Item (wrapped & right-aligned so QTY/WEIGHT never overlaps)
         val itemTitle = if (txn.saleCategory == "RAW_BLOCK_SALE" || (!txn.blockNumber.isNullOrBlank() && txn.slabId.isNullOrBlank() && isSale)) {
             "Raw Quarry Block (Direct Sale)"
         } else if (isPurchase) {
@@ -246,64 +346,107 @@ object InvoicePdfGenerator {
         } else {
             "Finished Slabs (Dressed & Polished)"
         }
-        canvas.drawText(itemTitle, 74f, y + 19f, paint)
-
-        canvas.drawText(txn.stoneColor ?: "Stone", 220f, y + 19f, paint)
-
-        val refId = txn.slabId?.takeIf { it.isNotBlank() } ?: txn.blockNumber?.takeIf { it.isNotBlank() } ?: "-"
-        canvas.drawText(refId, 310f, y + 19f, paint)
-
-        val qtyText = if (txn.squareFeet != null && txn.squareFeet > 0) {
-            String.format(Locale.US, "%.1f Sqft", txn.squareFeet)
+        val rawRefId = txn.slabId?.takeIf { it.isNotBlank() } ?: txn.blockNumber?.takeIf { it.isNotBlank() } ?: "-"
+        val refId = if (rawRefId.contains(",")) rawRefId.split(",").joinToString(", ") { it.trim() } else rawRefId
+        val effectiveSqft = resolveEffectiveSqft(txn)
+        val qtyText = if (effectiveSqft != null && effectiveSqft > 0) {
+            String.format(Locale.US, "%,.1f Sqft", effectiveSqft)
         } else if (txn.weightTons != null && txn.weightTons > 0) {
-            String.format(Locale.US, "%.2f Tons", txn.weightTons)
+            String.format(Locale.US, "%,.2f Tons", txn.weightTons)
         } else "-"
-        canvas.drawText(qtyText, 380f, y + 19f, paint)
 
-        val rateVal = txn.ratePerSqft ?: txn.ratePerTon ?: (if ((txn.squareFeet ?: 0.0) > 0) txn.amount / txn.squareFeet!! else if ((txn.weightTons ?: 0.0) > 0) txn.amount / txn.weightTons!! else 0.0)
-        canvas.drawText(if (rateVal > 0) String.format(Locale.US, "%,.0f", rateVal) else "-", 450f, y + 19f, paint)
-
+        val rateVal = txn.ratePerSqft ?: txn.ratePerTon ?: (if ((effectiveSqft ?: 0.0) > 0) txn.amount / effectiveSqft!! else if ((txn.weightTons ?: 0.0) > 0) txn.amount / txn.weightTons!! else 0.0)
+        val rateText = if (rateVal > 0) String.format(Locale.US, "%,.0f", rateVal) else "-"
         val lineTotal = if (txn.freightAmount != null && txn.freightAmount > 0 && isPurchase) txn.amount - txn.freightAmount else txn.amount
-        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        canvas.drawText(String.format(Locale.US, "%,.0f", lineTotal), 505f, y + 19f, paint)
+        val lineTotalText = String.format(Locale.US, "%,.0f", lineTotal)
 
-        y += 32f
+        paint.textSize = 8.5f
+        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        val descLines = wrapText(itemTitle, paint, 114f, maxLines = 3)
+        val varietyLines = wrapText(txn.stoneColor?.ifBlank { "Stone" } ?: "Stone", paint, 62f, maxLines = 3)
+        val refLines = wrapText(refId, paint, 78f, maxLines = 3)
+        val row1LineCount = maxOf(descLines.size, varietyLines.size, refLines.size, 1)
+        val row1Height = maxOf(30f, 12f + row1LineCount * 11.5f)
+
+        paint.color = Color.WHITE
+        canvas.drawRect(36f, y, PAGE_WIDTH - 36f, y + row1Height, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 0.8f
+        paint.color = Color.rgb(230, 232, 238)
+        canvas.drawRect(36f, y, PAGE_WIDTH - 36f, y + row1Height, paint)
+        paint.style = Paint.Style.FILL
+
+        paint.color = Color.rgb(40, 45, 55)
+        paint.textSize = 8.5f
+        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        canvas.drawText("1", colSrLeft, y + 16f, paint)
+        descLines.forEachIndexed { idx, line ->
+            canvas.drawText(line, colDescLeft, y + 16f + idx * 11.5f, paint)
+        }
+        varietyLines.forEachIndexed { idx, line ->
+            canvas.drawText(line, colVarietyLeft, y + 16f + idx * 11.5f, paint)
+        }
+        refLines.forEachIndexed { idx, line ->
+            canvas.drawText(line, colRefLeft, y + 16f + idx * 11.5f, paint)
+        }
+
+        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        drawRightAlignedFit(canvas, qtyText, colQtyRight, y + 16f, paint, 74f)
+        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        drawRightAlignedFit(canvas, rateText, colRateRight, y + 16f, paint, 53f)
+        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        drawRightAlignedFit(canvas, lineTotalText, colAmtRight, y + 16f, paint, 64f)
+
+        y += row1Height
 
         // Row 2: Freight if applicable
         if (txn.freightAmount != null && txn.freightAmount > 0) {
+            paint.textSize = 8.3f
+            paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+            val frDescLines = wrapText("Transportation & Quarry Freight", paint, 114f, maxLines = 2)
+            val frRefLines = wrapText(txn.vehicleNumber?.ifBlank { "-" } ?: "-", paint, 78f, maxLines = 2)
+            val frRowHeight = maxOf(26f, 10f + maxOf(frDescLines.size, frRefLines.size) * 11f)
+
             paint.color = Color.rgb(248, 249, 252)
-            canvas.drawRect(36f, y, PAGE_WIDTH - 36f, y + 26f, paint)
+            canvas.drawRect(36f, y, PAGE_WIDTH - 36f, y + frRowHeight, paint)
             paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 0.8f
             paint.color = Color.rgb(230, 232, 238)
-            canvas.drawRect(36f, y, PAGE_WIDTH - 36f, y + 26f, paint)
+            canvas.drawRect(36f, y, PAGE_WIDTH - 36f, y + frRowHeight, paint)
             paint.style = Paint.Style.FILL
 
             paint.color = Color.rgb(70, 75, 85)
-            paint.textSize = 9f
-            paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-            canvas.drawText("2", 46f, y + 17f, paint)
-            canvas.drawText("Transportation & Quarry Freight Charges", 74f, y + 17f, paint)
-            canvas.drawText("-", 220f, y + 17f, paint)
-            canvas.drawText(txn.vehicleNumber?.ifBlank { "-" } ?: "-", 310f, y + 17f, paint)
-            canvas.drawText("1 Trip", 380f, y + 17f, paint)
-            canvas.drawText(String.format(Locale.US, "%,.0f", txn.freightAmount), 450f, y + 17f, paint)
-
+            canvas.drawText("2", colSrLeft, y + 15f, paint)
+            frDescLines.forEachIndexed { idx, line ->
+                canvas.drawText(line, colDescLeft, y + 15f + idx * 11f, paint)
+            }
+            canvas.drawText("-", colVarietyLeft, y + 15f, paint)
+            frRefLines.forEachIndexed { idx, line ->
+                canvas.drawText(line, colRefLeft, y + 15f + idx * 11f, paint)
+            }
+            drawRightAlignedFit(canvas, "1 Trip", colQtyRight, y + 15f, paint, 74f)
+            drawRightAlignedFit(canvas, String.format(Locale.US, "%,.0f", txn.freightAmount), colRateRight, y + 15f, paint, 53f)
             paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            canvas.drawText(String.format(Locale.US, "%,.0f", txn.freightAmount), 505f, y + 17f, paint)
+            drawRightAlignedFit(canvas, String.format(Locale.US, "%,.0f", txn.freightAmount), colAmtRight, y + 15f, paint, 64f)
 
-            y += 26f
+            y += frRowHeight
         }
 
         // Financial Summary Box below table
         y += 16f
-        val sumBoxLeft = 320f
+        val sumBoxLeft = 316f
         val sumBoxRight = PAGE_WIDTH - 36f
 
+        val summaryLineCount = 4 +
+            (if (txn.freightAmount != null && txn.freightAmount > 0) 1 else 0) +
+            (if (totalAdditionalPaid > 0) 1 else 0)
+        val sumBoxHeight = maxOf(104f, 22f + summaryLineCount * 18f)
+
         paint.color = Color.WHITE
-        val sumRect = RectF(sumBoxLeft, y, sumBoxRight, y + 104f)
+        val sumRect = RectF(sumBoxLeft, y, sumBoxRight, y + sumBoxHeight)
         canvas.drawRoundRect(sumRect, 6f, 6f, paint)
         paint.style = Paint.Style.STROKE
-        paint.color = Color.rgb(212, 175, 55).apply { }
+        paint.color = Color.rgb(212, 175, 55)
         paint.strokeWidth = 1.2f
         canvas.drawRoundRect(sumRect, 6f, 6f, paint)
         paint.style = Paint.Style.FILL
@@ -311,15 +454,15 @@ object InvoicePdfGenerator {
         var sumY = y + 20f
         fun drawSummaryLine(label: String, amount: Double, isBold: Boolean = false, color: Int = Color.rgb(30, 35, 45)) {
             paint.color = Color.rgb(100, 105, 115)
-            paint.textSize = 9f
+            paint.textSize = 8.8f
             paint.typeface = if (isBold) Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD) else Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-            canvas.drawText(label, sumBoxLeft + 14f, sumY, paint)
+            canvas.drawText(label, sumBoxLeft + 12f, sumY, paint)
 
             paint.color = color
-            paint.textSize = if (isBold) 11f else 9.5f
+            paint.textSize = if (isBold) 10.5f else 9.2f
             paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             val amtStr = "Rs. " + String.format(Locale.US, "%,.0f", amount)
-            canvas.drawText(amtStr, sumBoxRight - 14f - paint.measureText(amtStr), sumY, paint)
+            canvas.drawText(amtStr, sumBoxRight - 12f - paint.measureText(amtStr), sumY, paint)
             sumY += 18f
         }
 
@@ -334,13 +477,35 @@ object InvoicePdfGenerator {
         }
 
         paint.color = Color.rgb(230, 232, 238)
-        canvas.drawLine(sumBoxLeft + 10f, sumY - 4f, sumBoxRight - 10f, sumY - 4f, paint)
+        canvas.drawLine(sumBoxLeft + 10f, sumY - 6f, sumBoxRight - 10f, sumY - 6f, paint)
+        sumY += 2f
 
         drawSummaryLine("NET BALANCE OUTSTANDING:", outstanding, isBold = true, color = if (outstanding > 0) Color.rgb(220, 53, 69) else Color.rgb(25, 135, 84))
 
+        // Terms & Conditions / Notes Box (Left bottom)
+        val noteY = y + 2f
+        paint.color = Color.rgb(110, 115, 125)
+        paint.textSize = 8.5f
+        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        canvas.drawText("REMARKS & BUSINESS NOTES:", 36f, noteY + 12f, paint)
+
+        paint.color = Color.rgb(70, 75, 85)
+        paint.textSize = 8f
+        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        val noteLines = wrapText(cleanRemarksText(txn.notes), paint, 268f, maxLines = 3)
+        noteLines.forEachIndexed { idx, line ->
+            canvas.drawText(line, 36f, noteY + 26f + idx * 11.5f, paint)
+        }
+        canvas.drawText(
+            "Double-entry journal posted & verified against General Ledger.",
+            36f,
+            noteY + 28f + noteLines.size * 11.5f,
+            paint
+        )
+
         // Multiple Payments Log Table (if follow-up installments exist)
         if (settlements.isNotEmpty()) {
-            val payY = y + 120f
+            val payY = y + sumBoxHeight + 14f
             paint.color = Color.rgb(240, 242, 246)
             canvas.drawRoundRect(RectF(36f, payY, PAGE_WIDTH - 36f, payY + 20f + (settlements.size * 18f)), 4f, 4f, paint)
 
@@ -355,26 +520,13 @@ object InvoicePdfGenerator {
                 paint.textSize = 8f
                 paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
                 canvas.drawText("${idx + 1}. Date: ${p.dateString}", 46f, rowY, paint)
-                canvas.drawText("Amount: Rs. " + String.format(Locale.US, "%,.0f", p.amount), 160f, rowY, paint)
-                canvas.drawText("Account: " + resolveAccountName(p.cashAccountId, allAccounts), 280f, rowY, paint)
-                canvas.drawText("Ref: " + (p.notes ?: p.id), 420f, rowY, paint)
+                canvas.drawText("Amount: Rs. " + String.format(Locale.US, "%,.0f", p.amount), 156f, rowY, paint)
+                canvas.drawText("Account: " + resolveAccountName(p.cashAccountId, allAccounts), 274f, rowY, paint)
+                val refNote = wrapText(p.notes ?: p.id, paint, 115f, maxLines = 1).first()
+                canvas.drawText("Ref: $refNote", 426f, rowY, paint)
                 rowY += 16f
             }
         }
-
-        // Terms & Conditions / Notes Box (Left bottom)
-        val noteY = y + 2f
-        paint.color = Color.rgb(110, 115, 125)
-        paint.textSize = 8.5f
-        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        canvas.drawText("REMARKS & BUSINESS NOTES:", 36f, noteY + 10f, paint)
-
-        paint.color = Color.rgb(70, 75, 85)
-        paint.textSize = 8f
-        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-        val noteContent = txn.notes?.ifBlank { "Goods sold/purchased in sound condition. Subject to SalZa Stone standard trade terms." } ?: "Goods sold/purchased in sound condition. Subject to SalZa Stone standard trade terms."
-        canvas.drawText(noteContent.take(65), 36f, noteY + 24f, paint)
-        canvas.drawText("Double-entry journal posted & verified against General Ledger.", 36f, noteY + 38f, paint)
 
         // Footer & Signatures
         val footY = PAGE_HEIGHT - 65f

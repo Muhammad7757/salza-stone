@@ -229,9 +229,11 @@ export function HistoricalMigrationPanel() {
             <ShieldCheck size={13} />
             Spark Free Only
           </span>
-          <span className="status-pill amber">
+          <span className={`status-pill ${firebaseProjectMetadata.liveSyncEnabled ? "sky" : "amber"}`}>
             <Lock size={13} />
-            Live Sync: OFF
+            {firebaseProjectMetadata.liveSyncEnabled
+              ? "Live Sync: ON (Writes Guarded)"
+              : "Live Sync: OFF (Migration Ready)"}
           </span>
         </div>
       </div>
@@ -665,7 +667,12 @@ export function HistoricalMigrationPanel() {
             <div>Failed: <span className="mono">{executionResult.failedCount}</span></div>
             <div>Conflicts: <span className="mono">{executionResult.conflictCount}</span></div>
             <div>Batches: <span className="mono">{executionResult.executedBatches}/{executionResult.totalBatches}</span></div>
-            <div>Live Sync: <span className="mono">OFF (false)</span></div>
+            <div>
+              Live Sync:{" "}
+              <span className="mono">
+                {firebaseProjectMetadata.liveSyncEnabled ? "ON" : "OFF (false)"}
+              </span>
+            </div>
           </div>
 
           {executionResult.errorMessage && (

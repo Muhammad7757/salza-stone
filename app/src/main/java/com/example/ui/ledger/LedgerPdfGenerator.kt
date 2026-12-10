@@ -471,9 +471,9 @@ object LedgerPdfGenerator {
         canvas.drawText("PREMIUM MARBLE & GRANITE • QUARRY MINING & GANG SAW MILLS", MARGIN_LEFT, 52f, paint)
 
         paint.color = Color.rgb(195, 200, 210)
-        paint.textSize = 8f
-        canvas.drawText("Plot 12-B Industrial Estate • Quarry Highway Zone | Phone: +92 300 1234567", MARGIN_LEFT, 68f, paint)
-        canvas.drawText("Email: salzastone.sales@gmail.com | Generated: $generatedAt", MARGIN_LEFT, 81f, paint)
+        paint.textSize = 6.9f
+        canvas.drawText("Plot 54-B Industrial Estate • Bhter Mor Taxila Wah Cantt | Phone: +92 300 4002117 | +92 310 8497786", MARGIN_LEFT, 68f, paint)
+        canvas.drawText("Email: muhammadzafarb55@gmail.com | Generated: $generatedAt", MARGIN_LEFT, 81f, paint)
 
         // Banner right title
         paint.color = GOLD

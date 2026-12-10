@@ -196,6 +196,9 @@ class BackupDownloadsExportTest {
         }
 
         val lazyList = composeRule.onNodeWithTag("qa_backups_lazy_column")
+        lazyList.performScrollToNode(hasTestTag("settings_category_header_migration"))
+        composeRule.onNodeWithTag("settings_category_header_migration").performClick()
+        composeRule.waitForIdle()
         lazyList.performScrollToNode(hasTestTag("export_backup_json_downloads_button"))
 
         // Verify existing Create Backup & Copy JSON buttons remain intact alongside the new button

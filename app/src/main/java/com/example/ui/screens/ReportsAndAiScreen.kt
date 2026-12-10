@@ -1281,6 +1281,20 @@ fun IndustrialQaAndBackupsTab(
     var isFinancialDataCleared by remember { mutableStateOf(false) }
     var showSyncConflictsDialog by remember { mutableStateOf(false) }
 
+    var settingsSearchQuery by remember { mutableStateOf("") }
+    var expandedCategories by remember { mutableStateOf(buildDefaultExpandedSettingsState()) }
+
+    val isSearchActive = settingsSearchQuery.isNotBlank()
+    val filteredCategories = remember(settingsSearchQuery) {
+        filterSettingsCategories(settingsSearchQuery)
+    }
+    val visibleCategoryIds = remember(filteredCategories) {
+        filteredCategories.map { it.id }.toSet()
+    }
+    fun isCategoryExpanded(id: SettingsCategoryId): Boolean =
+        isSearchActive || (expandedCategories[id] == true)
+    val allCategoriesExpanded = SETTINGS_CATEGORIES.all { expandedCategories[it.id] == true }
+
     // Run integrity audit on initial launch
     LaunchedEffect(Unit) {
         integrityReport = onRunIntegrityAudit()
@@ -1289,129 +1303,429 @@ fun IndustrialQaAndBackupsTab(
         }
     }
 
+    val appearanceDescriptor = SETTINGS_CATEGORIES.first { it.id == SettingsCategoryId.APPEARANCE }
+    val workflowsDescriptor = SETTINGS_CATEGORIES.first { it.id == SettingsCategoryId.WORKFLOWS }
+    val accountSyncDescriptor = SETTINGS_CATEGORIES.first { it.id == SettingsCategoryId.ACCOUNT_SYNC }
+    val migrationDescriptor = SETTINGS_CATEGORIES.first { it.id == SettingsCategoryId.MIGRATION }
+    val diagnosticsDescriptor = SETTINGS_CATEGORIES.first { it.id == SettingsCategoryId.DIAGNOSTICS }
+
+    val totalSyncAttentionCount = maxOf(attentionSyncItems.size, conflictSyncCount + exhaustedFailedSyncCount)
+    val roleShortLabel = when (currentRole) {
+        UserRole.OWNER -> "Owner"
+        UserRole.ACCOUNTANT -> "Accountant"
+        UserRole.YARD_MANAGER -> "Yard Mgr"
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .testTag("qa_backups_lazy_column"),
         contentPadding = PaddingValues(bottom = 96.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 0. Appearance & Theme Settings Card
-        item {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("settings_theme_card"),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-                border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(BorderSubtle))
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+        item(key = "settings_search_toolbar") {
+            SettingsSearchAndControlsBar(
+                searchQuery = settingsSearchQuery,
+                onSearchQueryChange = { settingsSearchQuery = it },
+                visibleCount = filteredCategories.size,
+                totalCount = SETTINGS_CATEGORIES.size,
+                allExpanded = allCategoriesExpanded,
+                onExpandAll = { expandedCategories = setAllSettingsExpanded(true) },
+                onCollapseAll = { expandedCategories = setAllSettingsExpanded(false) }
+            )
+        }
+
+        if (filteredCategories.isEmpty()) {
+            item(key = "settings_empty_search") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_empty_search_card"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                    border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(BorderSubtle))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.Palette, contentDescription = null, tint = GoldPrimary)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Column {
+                        Text(
+                            text = "No matching settings found for \"${settingsSearchQuery.trim()}\"",
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.padding(top = 4.dp))
+                        Text(
+                            text = "Try searching for theme, aggregate, sync, backup, integrity, or reset.",
+                            color = TextSecondary,
+                            fontSize = 12.sp
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = { settingsSearchQuery = "" },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("Clear Search", color = GoldPrimary, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // CATEGORY 1: Appearance & Security Profile
+        if (SettingsCategoryId.APPEARANCE in visibleCategoryIds) {
+            item(key = "header_appearance") {
+                SettingsAccordionCategoryHeader(
+                    descriptor = appearanceDescriptor,
+                    expanded = isCategoryExpanded(SettingsCategoryId.APPEARANCE),
+                    statusBadgeText = "${currentThemeMode.name} • $roleShortLabel",
+                    statusBadgeColor = GoldPrimary,
+                    onToggle = {
+                        expandedCategories = expandedCategories.toMutableMap().apply {
+                            this[SettingsCategoryId.APPEARANCE] = !(this[SettingsCategoryId.APPEARANCE] ?: true)
+                        }
+                    }
+                )
+            }
+        }
+
+        if (SettingsCategoryId.APPEARANCE in visibleCategoryIds && isCategoryExpanded(SettingsCategoryId.APPEARANCE)) {
+            // 0. Appearance & Theme Settings Card
+            item(key = "card_appearance_theme") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_theme_card"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                    border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(BorderSubtle))
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Default.Palette, contentDescription = null, tint = GoldPrimary, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = "Appearance & Theme Settings",
+                                        color = TextPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "Saved automatically across app restarts",
+                                        color = TextMuted,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(GoldPrimary.copy(alpha = 0.16f))
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
                                 Text(
-                                    text = "Appearance & Theme Settings",
+                                    text = currentThemeMode.name,
+                                    color = GoldPrimary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            AppThemeMode.entries.forEach { mode ->
+                                val isSelected = currentThemeMode == mode
+                                val icon = when (mode) {
+                                    AppThemeMode.DARK -> Icons.Default.DarkMode
+                                    AppThemeMode.LIGHT -> Icons.Default.LightMode
+                                    AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
+                                }
+                                val shortLabel = when (mode) {
+                                    AppThemeMode.DARK -> "Dark"
+                                    AppThemeMode.LIGHT -> "Light"
+                                    AppThemeMode.SYSTEM -> "System"
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 54.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (isSelected) GoldPrimary.copy(alpha = 0.14f) else SurfaceElevated)
+                                        .border(
+                                            width = if (isSelected) 1.5.dp else 1.dp,
+                                            color = if (isSelected) GoldPrimary else BorderSubtle,
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable {
+                                            onThemeModeSelected(mode)
+                                            Toast.makeText(context, "Theme set to ${mode.title}", Toast.LENGTH_SHORT).show()
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 8.dp)
+                                        .testTag("theme_option_${mode.name}"),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = mode.title,
+                                            tint = if (isSelected) GoldPrimary else TextSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = shortLabel,
+                                            color = if (isSelected) GoldPrimary else TextPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = if (isSelected) "Active" else "Tap",
+                                        color = if (isSelected) GoldPrimary else TextMuted,
+                                        fontSize = 9.sp,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Role card (second item in APPEARANCE category, below Theme card so theme options stay at top)
+        // Rendered immediately after workflows? Wait: keep Role inside APPEARANCE below Theme card!
+        if (SettingsCategoryId.APPEARANCE in visibleCategoryIds && isCategoryExpanded(SettingsCategoryId.APPEARANCE)) {
+            item(key = "card_role_profile") {
+                val roleColor = when (currentRole) {
+                    UserRole.OWNER -> GoldPrimary
+                    UserRole.ACCOUNTANT -> SkyBlue
+                    UserRole.YARD_MANAGER -> ProfitGreen
+                }
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                    border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(BorderSubtle))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = GoldPrimary)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Security Profile & Role", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(roleColor.copy(alpha = 0.2f))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = currentRole.title,
+                                    color = roleColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = currentRole.description,
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text("Switch Active Role Profile:", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            UserRole.values().forEach { role ->
+                                val isSelected = role == currentRole
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isSelected) GoldPrimary else SurfaceElevated)
+                                        .clickable {
+                                            onRoleSelected(role)
+                                            Toast.makeText(context, "Switched to ${role.title}", Toast.LENGTH_SHORT).show()
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = role.name.replace("_", " "),
+                                        color = if (isSelected) OnGoldAccent else TextPrimary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // CATEGORY 2: Production & Sales Workflows
+        if (SettingsCategoryId.WORKFLOWS in visibleCategoryIds) {
+            item(key = "header_workflows") {
+                val prodShort = if (finishedSlabProductionMode == "AGGREGATE") "Agg" else "Dim"
+                val saleShort = if (finishedSlabSaleMode == "AGGREGATE") "Agg" else "Dim"
+                SettingsAccordionCategoryHeader(
+                    descriptor = workflowsDescriptor,
+                    expanded = isCategoryExpanded(SettingsCategoryId.WORKFLOWS),
+                    statusBadgeText = "Prod: $prodShort • Sale: $saleShort",
+                    statusBadgeColor = SkyBlue,
+                    onToggle = {
+                        expandedCategories = expandedCategories.toMutableMap().apply {
+                            this[SettingsCategoryId.WORKFLOWS] = !(this[SettingsCategoryId.WORKFLOWS] ?: true)
+                        }
+                    }
+                )
+            }
+        }
+
+        if (SettingsCategoryId.WORKFLOWS in visibleCategoryIds && isCategoryExpanded(SettingsCategoryId.WORKFLOWS)) {
+            item(key = "card_erp_modes") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_erp_modes_card"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                    border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(BorderSubtle))
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "ERP Operation Modes",
                                     color = TextPrimary,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "Saved automatically across app restarts",
+                                    text = "Select Production and Sale calculation modes independently",
                                     color = TextMuted,
                                     fontSize = 11.sp
                                 )
                             }
                         }
 
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(GoldPrimary.copy(alpha = 0.16f))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = currentThemeMode.name,
-                                color = GoldPrimary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
+                        Spacer(modifier = Modifier.height(12.dp))
 
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AppThemeMode.entries.forEach { mode ->
-                            val isSelected = currentThemeMode == mode
-                            val icon = when (mode) {
-                                AppThemeMode.DARK -> Icons.Default.DarkMode
-                                AppThemeMode.LIGHT -> Icons.Default.LightMode
-                                AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 52.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (isSelected) GoldPrimary.copy(alpha = 0.12f) else SurfaceElevated)
-                                    .border(
-                                        width = if (isSelected) 1.5.dp else 1.dp,
-                                        color = if (isSelected) GoldPrimary else BorderSubtle,
-                                        shape = RoundedCornerShape(10.dp)
-                                    )
-                                    .clickable {
-                                        onThemeModeSelected(mode)
-                                        Toast.makeText(context, "Theme set to ${mode.title}", Toast.LENGTH_SHORT).show()
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp)
-                                    .testTag("theme_option_${mode.name}"),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
+                        Text("Finished Slab Production", color = GoldPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = if (finishedSlabProductionMode == "AGGREGATE") {
+                                "Aggregate Mode: Select block, enter total pieces & total produced sqft directly"
+                            } else {
+                                "Dimension Mode: Enter each slab's length & standard width to auto-compute sqft"
+                            },
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("DIMENSION" to "Dimension Mode", "AGGREGATE" to "Aggregate Sqft").forEach { (valKey, title) ->
+                                val isSel = finishedSlabProductionMode == valKey
+                                Button(
+                                    onClick = {
+                                        onFinishedSlabProductionModeSelected(valKey)
+                                        Toast.makeText(
+                                            context,
+                                            "Slab Production Mode set to ${if (valKey == "AGGREGATE") "Aggregate Sqft" else "Dimension"}",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
                                     modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isSelected) GoldPrimary else SurfaceCard),
-                                    contentAlignment = Alignment.Center
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("prod_mode_$valKey"),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isSel) GoldPrimary else SurfaceElevated,
+                                        contentColor = if (isSel) OnGoldAccent else TextPrimary
+                                    ),
+                                    shape = RoundedCornerShape(8.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = icon,
-                                        contentDescription = mode.title,
-                                        tint = if (isSelected) OnGoldAccent else TextSecondary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                    Text(title, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = mode.title,
-                                        color = if (isSelected) GoldPrimary else TextPrimary,
-                                        fontSize = 13.sp,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = mode.subtitle,
-                                        color = TextSecondary,
-                                        fontSize = 11.sp,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                if (isSelected) {
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Icon(
-                                        imageVector = Icons.Default.CheckCircle,
-                                        contentDescription = "Selected",
-                                        tint = GoldPrimary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        Text("Finished Slab Sale", color = GoldPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = if (finishedSlabSaleMode == "AGGREGATE") {
+                                "Aggregate Mode: Select finished stock lot(s) with + Add Line, enter sold sqft & rate/sqft"
+                            } else {
+                                "Existing Mode: Match slab widths & individual lengths from inventory"
+                            },
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("DIMENSION" to "Existing / Dimension", "AGGREGATE" to "Aggregate Sqft").forEach { (valKey, title) ->
+                                val isSel = finishedSlabSaleMode == valKey
+                                Button(
+                                    onClick = {
+                                        onFinishedSlabSaleModeSelected(valKey)
+                                        Toast.makeText(
+                                            context,
+                                            "Slab Sale Mode set to ${if (valKey == "AGGREGATE") "Aggregate Sqft" else "Existing Dimension"}",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("sale_mode_$valKey"),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isSel) GoldPrimary else SurfaceElevated,
+                                        contentColor = if (isSel) OnGoldAccent else TextPrimary
+                                    ),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(title, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -1420,248 +1734,79 @@ fun IndustrialQaAndBackupsTab(
             }
         }
 
-        // 0.1 ERP Operation Modes Card
-        item {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("settings_erp_modes_card"),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-                border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(BorderSubtle))
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "ERP Operation Modes",
-                                color = TextPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "Select Production and Sale calculation modes independently",
-                                color = TextMuted,
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    Text("Finished Slab Production", color = GoldPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        text = if (finishedSlabProductionMode == "AGGREGATE") {
-                            "Aggregate Mode: Select block, enter total pieces & total produced sqft directly"
-                        } else {
-                            "Dimension Mode: Enter each slab's length & standard width to auto-compute sqft"
-                        },
-                        color = TextSecondary,
-                        fontSize = 11.sp
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("DIMENSION" to "Dimension Mode", "AGGREGATE" to "Aggregate Sqft").forEach { (valKey, title) ->
-                            val isSel = finishedSlabProductionMode == valKey
-                            Button(
-                                onClick = {
-                                    onFinishedSlabProductionModeSelected(valKey)
-                                    Toast.makeText(
-                                        context,
-                                        "Slab Production Mode set to ${if (valKey == "AGGREGATE") "Aggregate Sqft" else "Dimension"}",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag("prod_mode_$valKey"),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (isSel) GoldPrimary else SurfaceElevated,
-                                    contentColor = if (isSel) OnGoldAccent else TextPrimary
-                                ),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Text(title, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Text("Finished Slab Sale", color = GoldPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        text = if (finishedSlabSaleMode == "AGGREGATE") {
-                            "Aggregate Mode: Select finished stock lot, enter total sqft sold & rate/sqft"
-                        } else {
-                            "Existing Mode: Match slab widths & individual lengths from inventory"
-                        },
-                        color = TextSecondary,
-                        fontSize = 11.sp
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("DIMENSION" to "Existing / Dimension", "AGGREGATE" to "Aggregate Sqft").forEach { (valKey, title) ->
-                            val isSel = finishedSlabSaleMode == valKey
-                            Button(
-                                onClick = {
-                                    onFinishedSlabSaleModeSelected(valKey)
-                                    Toast.makeText(
-                                        context,
-                                        "Slab Sale Mode set to ${if (valKey == "AGGREGATE") "Aggregate Sqft" else "Existing Dimension"}",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag("sale_mode_$valKey"),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (isSel) GoldPrimary else SurfaceElevated,
-                                    contentColor = if (isSel) OnGoldAccent else TextPrimary
-                                ),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Text(title, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
+        // CATEGORY 3: Account & Cloud Sync
+        if (SettingsCategoryId.ACCOUNT_SYNC in visibleCategoryIds) {
+            item(key = "header_account_sync") {
+                val syncBadgeText = when {
+                    totalSyncAttentionCount > 0 -> "$totalSyncAttentionCount issue(s)"
+                    pendingSyncCount > 0 -> "$pendingSyncCount pending"
+                    inboundSyncState.isListening -> "LIVE"
+                    cloudMembership?.isAuthorized == true -> "VERIFIED"
+                    else -> "OFFLINE"
                 }
-            }
-        }
-
-        // 1. Role-Based Access Profile Card
-        item {
-            val roleColor = when (currentRole) {
-                UserRole.OWNER -> GoldPrimary
-                UserRole.ACCOUNTANT -> SkyBlue
-                UserRole.YARD_MANAGER -> ProfitGreen
-            }
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-                border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(BorderSubtle))
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = GoldPrimary)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Security Profile & Role", color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(roleColor.copy(alpha = 0.2f))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = currentRole.title,
-                                color = roleColor,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = currentRole.description,
-                        color = TextSecondary,
-                        fontSize = 12.sp
-                    )
-
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text("Switch Active Role Profile:", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        UserRole.values().forEach { role ->
-                            val isSelected = role == currentRole
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 38.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (isSelected) GoldPrimary else SurfaceElevated)
-                                    .clickable {
-                                        onRoleSelected(role)
-                                        Toast.makeText(context, "Switched to ${role.title}", Toast.LENGTH_SHORT).show()
-                                    }
-                                    .padding(horizontal = 4.dp, vertical = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = role.name.replace("_", " "),
-                                    color = if (isSelected) OnGoldAccent else TextPrimary,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
+                val syncBadgeColor = when {
+                    totalSyncAttentionCount > 0 -> AmberPending
+                    inboundSyncState.isListening -> ProfitGreen
+                    cloudMembership?.isAuthorized == true -> SkyBlue
+                    else -> AmberPending
                 }
-            }
-        }
-
-        // 1b. Cloud Sync & Organization Authentication Card
-        item {
-            var isSigningIn by remember { mutableStateOf(false) }
-            var authErrorMsg by remember { mutableStateOf<String?>(null) }
-            val membershipStatus = cloudMembership?.status ?: CloudAuthManager.MembershipStatus.UNAUTHENTICATED
-            val isAuthorized = cloudMembership?.isAuthorized == true
-            val isAdminAuthorized = cloudMembership?.isAdminAuthorized == true
-            val isExpectedDb = cloudMembership?.isExpectedDatabase ?: true
-            val syncActive = inboundSyncState.isListening
-            val launchInteractiveGoogleSignIn = {
-                isSigningIn = true
-                authErrorMsg = null
-                val credentialManager = CredentialManager.create(context)
-                coroutineScope.launch {
-                    when (val outcome = GoogleAuthHelper.signInInteractively(context, credentialManager)) {
-                        is GoogleAuthHelper.AuthOutcome.SignedIn -> {
-                            onRefreshCloudSync()
-                        }
-                        is GoogleAuthHelper.AuthOutcome.Cancelled,
-                        GoogleAuthHelper.AuthOutcome.NoSavedSession -> {
-                            // User cancelled; keep offline Room UI responsive
-                        }
-                        is GoogleAuthHelper.AuthOutcome.Failed -> {
-                            authErrorMsg = outcome.message
+                SettingsAccordionCategoryHeader(
+                    descriptor = accountSyncDescriptor,
+                    expanded = isCategoryExpanded(SettingsCategoryId.ACCOUNT_SYNC),
+                    statusBadgeText = syncBadgeText,
+                    statusBadgeColor = syncBadgeColor,
+                    onToggle = {
+                        expandedCategories = expandedCategories.toMutableMap().apply {
+                            this[SettingsCategoryId.ACCOUNT_SYNC] = !(this[SettingsCategoryId.ACCOUNT_SYNC] ?: false)
                         }
                     }
-                    isSigningIn = false
-                }
-            }
-
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("cloud_sync_auth_card"),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-                border = CardDefaults.outlinedCardBorder().copy(
-                    brush = androidx.compose.ui.graphics.SolidColor(
-                        if (syncActive) ProfitGreen.copy(alpha = 0.6f) else BorderSubtle
-                    )
                 )
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+            }
+        }
+
+        if (SettingsCategoryId.ACCOUNT_SYNC in visibleCategoryIds && isCategoryExpanded(SettingsCategoryId.ACCOUNT_SYNC)) {
+            item(key = "card_cloud_sync") {
+                var isSigningIn by remember { mutableStateOf(false) }
+                var authErrorMsg by remember { mutableStateOf<String?>(null) }
+                val membershipStatus = cloudMembership?.status ?: CloudAuthManager.MembershipStatus.UNAUTHENTICATED
+                val isAuthorized = cloudMembership?.isAuthorized == true
+                val isAdminAuthorized = cloudMembership?.isAdminAuthorized == true
+                val isExpectedDb = cloudMembership?.isExpectedDatabase ?: true
+                val syncActive = inboundSyncState.isListening
+                val launchInteractiveGoogleSignIn = {
+                    isSigningIn = true
+                    authErrorMsg = null
+                    val credentialManager = CredentialManager.create(context)
+                    coroutineScope.launch {
+                        when (val outcome = GoogleAuthHelper.signInInteractively(context, credentialManager)) {
+                            is GoogleAuthHelper.AuthOutcome.SignedIn -> {
+                                onRefreshCloudSync()
+                            }
+                            is GoogleAuthHelper.AuthOutcome.Cancelled,
+                            GoogleAuthHelper.AuthOutcome.NoSavedSession -> {
+                                // User cancelled; keep offline Room UI responsive
+                            }
+                            is GoogleAuthHelper.AuthOutcome.Failed -> {
+                                authErrorMsg = outcome.message
+                            }
+                        }
+                        isSigningIn = false
+                    }
+                }
+
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("cloud_sync_auth_card"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                    border = CardDefaults.outlinedCardBorder().copy(
+                        brush = androidx.compose.ui.graphics.SolidColor(
+                            if (syncActive) ProfitGreen.copy(alpha = 0.6f) else BorderSubtle
+                        )
+                    )
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1739,7 +1884,7 @@ fun IndustrialQaAndBackupsTab(
                                 if (exhaustedFailedSyncCount > 0) {
                                     append(" • $exhaustedFailedSyncCount stalled")
                                 }
-                                append(" • Write Guard: ${if (SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED) "LIVE" else "OFF"}")
+                                append(" • Cloud Writes: ${if (SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED) "ENABLED" else "READ-ONLY GUARDED"}")
                             },
                             color = GoldLight,
                             fontSize = 11.sp,
@@ -1753,7 +1898,7 @@ fun IndustrialQaAndBackupsTab(
                                 if (exhaustedFailedSyncCount > 0) {
                                     append(" • $exhaustedFailedSyncCount stalled")
                                 }
-                                append(" Room v6 change(s) • Write Guard: ${if (SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED) "LIVE" else "DISABLED"}")
+                                append(" Room v6 change(s) • Cloud Writes: ${if (SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED) "ENABLED" else "READ-ONLY GUARDED"}")
                             },
                             color = TextMuted,
                             fontSize = 11.sp
@@ -2071,9 +2216,36 @@ fun IndustrialQaAndBackupsTab(
                 }
             }
         }
+        }
+
+        // CATEGORY 4: Backup & Historical Migration
+        if (SettingsCategoryId.MIGRATION in visibleCategoryIds) {
+            item(key = "header_migration") {
+                val migBadgeText = when {
+                    backupStatusMessage != null -> "Exported"
+                    migrationDiffManifest != null && migrationDiffManifest.totalPendingUploads > 0 -> "${migrationDiffManifest.totalPendingUploads} to upload"
+                    savedBackups.isNotEmpty() -> "${savedBackups.size} snapshots"
+                    SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED -> "Ready"
+                    else -> "Guarded"
+                }
+                val migBadgeColor = if (SalzaSyncWorker.LIVE_PRODUCTION_WRITES_ENABLED) ProfitGreen else GoldPrimary
+                SettingsAccordionCategoryHeader(
+                    descriptor = migrationDescriptor,
+                    expanded = isCategoryExpanded(SettingsCategoryId.MIGRATION),
+                    statusBadgeText = migBadgeText,
+                    statusBadgeColor = migBadgeColor,
+                    onToggle = {
+                        expandedCategories = expandedCategories.toMutableMap().apply {
+                            this[SettingsCategoryId.MIGRATION] = !(this[SettingsCategoryId.MIGRATION] ?: false)
+                        }
+                    }
+                )
+            }
+        }
 
         // 1c. Historical Room v6 -> Firestore Migration & Diff Control Card
-        item {
+        if (SettingsCategoryId.MIGRATION in visibleCategoryIds && isCategoryExpanded(SettingsCategoryId.MIGRATION)) {
+        item(key = "card_historical_migration") {
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2247,324 +2419,11 @@ fun IndustrialQaAndBackupsTab(
                 }
             }
         }
-
-        // 2. Mathematical Double-Entry Integrity Checker Card
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-                border = CardDefaults.outlinedCardBorder().copy(
-                    brush = androidx.compose.ui.graphics.SolidColor(
-                        if (integrityReport?.isBalanced == true) ProfitGreen.copy(alpha = 0.6f) else BorderSubtle
-                    )
-                )
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f).padding(end = 8.dp)
-                        ) {
-                            Icon(Icons.Default.Balance, contentDescription = null, tint = GoldPrimary)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Double-Entry Mathematical Integrity",
-                                color = TextPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        if (integrityReport != null) {
-                            val balanced = integrityReport!!.isBalanced
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (balanced) ProfitGreen.copy(alpha = 0.2f) else LossRed.copy(alpha = 0.2f))
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = if (balanced) "✓ 100% BALANCED" else "⚠ VARIANCE DETECTED",
-                                    color = if (balanced) ProfitGreen else LossRed,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Real-time ledger audit verifying Σ Debits = Σ Credits across all journals, ensuring non-negative block & slab stock, and reconciling cash accounts.",
-                        color = TextSecondary,
-                        fontSize = 12.sp
-                    )
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    if (integrityReport != null) {
-                        val report = integrityReport!!
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(SurfaceDark)
-                                .padding(12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Total Debits", color = TextMuted, fontSize = 11.sp)
-                                CurrencyText(amount = report.totalDebits, color = SkyBlue, fontSize = 13, fontWeight = FontWeight.Bold)
-                            }
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Text("Total Credits", color = TextMuted, fontSize = 11.sp)
-                                CurrencyText(amount = report.totalCredits, color = SkyBlue, fontSize = 13, fontWeight = FontWeight.Bold)
-                            }
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                horizontalAlignment = Alignment.End
-                            ) {
-                                Text("Variance (Δ)", color = TextMuted, fontSize = 11.sp)
-                                Text(
-                                    text = if (report.delta < 0.01) "Rs. 0.00 (Zero)" else "Rs. ${"%.2f".format(report.delta)}",
-                                    color = if (report.delta < 0.01) ProfitGreen else LossRed,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("Accounts: ${report.accountCount} | Txns: ${report.transactionCount}", color = TextSecondary, fontSize = 11.sp)
-                            Text("Blocks: ${report.rawBlockCount} | Slabs: ${report.finishedSlabCount}", color = TextSecondary, fontSize = 11.sp)
-                        }
-
-                        if (report.issues.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text("Anomalies Found:", color = LossRed, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            report.issues.forEach { issue ->
-                                Text("• $issue", color = LossRed, fontSize = 11.sp)
-                            }
-                        } else {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text("✓ Zero variance. All ledgers, stock, and journals perfectly balanced.", color = ProfitGreen, fontSize = 11.sp)
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    Button(
-                        onClick = {
-                            coroutineScope.launch {
-                                isCheckingIntegrity = true
-                                integrityReport = onRunIntegrityAudit()
-                                isCheckingIntegrity = false
-                                Toast.makeText(context, "Integrity audit completed", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary),
-                        enabled = !isCheckingIntegrity
-                    ) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = OnGoldAccent, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isCheckingIntegrity) "Auditing All Ledgers..." else "Run Deep Audit & Verify Balance",
-                            color = OnGoldAccent,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp
-                        )
-                    }
-                }
-            }
         }
 
-        // 2b. Historical Pending-Rate Inventory Reconciliation Verification Report Card
-        item {
-            val rec = activeReconciliation
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("pending_rate_reconciliation_card"),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-                border = CardDefaults.outlinedCardBorder().copy(
-                    brush = androidx.compose.ui.graphics.SolidColor(
-                        if ((rec?.failedPendingBlocksCount ?: 0) > 0) AmberPending.copy(alpha = 0.7f) else BorderSubtle
-                    )
-                )
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = GoldPrimary)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Historical Pending-Rate Reconciliation",
-                                color = TextPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Verifies older Pending Rate Purchase transactions are safely linked to Block Inventory without creating duplicates or supplier payables.",
-                        color = TextSecondary,
-                        fontSize = 12.sp
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-                    if (rec != null) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(SurfaceDark)
-                                .padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                                Text("Found", color = TextMuted, fontSize = 11.sp)
-                                Text("${rec.missingPendingBlocksFound}", color = AmberPending, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                            }
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                                Text("Restored", color = TextMuted, fontSize = 11.sp)
-                                Text("${rec.restoredPendingBlocksCount}", color = ProfitGreen, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                            }
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                                Text("Skipped", color = TextMuted, fontSize = 11.sp)
-                                Text("${rec.skippedPendingBlocksCount}", color = SkyBlue, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                            }
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                                Text("Failed", color = TextMuted, fontSize = 11.sp)
-                                Text(
-                                    text = "${rec.failedPendingBlocksCount}",
-                                    color = if (rec.failedPendingBlocksCount > 0) LossRed else TextSecondary,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-
-                        if (rec.pendingReconciliationItems.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            rec.pendingReconciliationItems.take(12).forEach { item ->
-                                val statusColor = when (item.status) {
-                                    "RESTORED" -> ProfitGreen
-                                    "FAILED" -> LossRed
-                                    else -> SkyBlue
-                                }
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 3.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(SurfaceDark)
-                                        .padding(horizontal = 10.dp, vertical = 8.dp)
-                                        .testTag("diag_item_${item.transactionId}"),
-                                    verticalAlignment = Alignment.Top
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(statusColor.copy(alpha = 0.2f))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    ) {
-                                        Text(item.status, color = statusColor, fontSize = 9.sp, fontWeight = FontWeight.Bold)
-                                    }
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(
-                                            text = "Txn: ${item.transactionId} • Block #${item.blockNumber}",
-                                            color = TextPrimary,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = "RawBlock ID: ${item.rawBlockId ?: "(None)"} • Status: ${item.purchaseStatus} • Linkage: ${item.inventoryLinkage}",
-                                            color = GoldLight,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                        if (item.visibilityFailureReason.isNotBlank()) {
-                                            Text(
-                                                text = "Diagnosis: ${item.visibilityFailureReason}",
-                                                color = TextSecondary,
-                                                fontSize = 10.sp
-                                            )
-                                        }
-                                        Text(item.reason, color = TextMuted, fontSize = 10.sp)
-                                    }
-                                }
-                            }
-                        } else {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                text = "✓ All pending-rate purchases are in sync with Block Inventory.",
-                                color = ProfitGreen,
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Button(
-                        onClick = {
-                            coroutineScope.launch {
-                                isRunningReconciliation = true
-                                activeReconciliation = onRunHistoricalReconciliation()
-                                integrityReport = onRunIntegrityAudit()
-                                isRunningReconciliation = false
-                                Toast.makeText(context, "Historical reconciliation verification completed", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("btn_run_pending_reconciliation"),
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated),
-                        enabled = !isRunningReconciliation
-                    ) {
-                        Text(
-                            text = if (isRunningReconciliation) "Verifying Historical Records..." else "Re-Verify Pending Rate Sync",
-                            color = GoldPrimary,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp
-                        )
-                    }
-                }
-            }
-        }
-
-        // 3. Database Backup & Disaster Recovery Card
-        item {
+        // 3. Database Backup & Disaster Recovery Card (inside Backup & Historical Migration category)
+        if (SettingsCategoryId.MIGRATION in visibleCategoryIds && isCategoryExpanded(SettingsCategoryId.MIGRATION)) {
+        item(key = "card_database_backup_restore") {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
@@ -2788,9 +2647,355 @@ fun IndustrialQaAndBackupsTab(
                 }
             }
         }
+        }
+
+        // CATEGORY 5: Integrity, Audit & System Reset
+        if (SettingsCategoryId.DIAGNOSTICS in visibleCategoryIds) {
+            item(key = "header_diagnostics") {
+                val diagBalanced = integrityReport?.isBalanced ?: true
+                val pendingReconIssues = activeReconciliation?.failedPendingBlocksCount ?: 0
+                val diagBadgeText = when {
+                    !diagBalanced || pendingReconIssues > 0 -> "Attention"
+                    integrityReport != null -> "Balanced"
+                    else -> "${auditLogs.size} logs"
+                }
+                val diagBadgeColor = if (!diagBalanced || pendingReconIssues > 0) LossRed else ProfitGreen
+                SettingsAccordionCategoryHeader(
+                    descriptor = diagnosticsDescriptor,
+                    expanded = isCategoryExpanded(SettingsCategoryId.DIAGNOSTICS),
+                    statusBadgeText = diagBadgeText,
+                    statusBadgeColor = diagBadgeColor,
+                    onToggle = {
+                        expandedCategories = expandedCategories.toMutableMap().apply {
+                            this[SettingsCategoryId.DIAGNOSTICS] = !(this[SettingsCategoryId.DIAGNOSTICS] ?: false)
+                        }
+                    }
+                )
+            }
+        }
+
+        // 2. Mathematical Double-Entry Integrity Checker Card
+        if (SettingsCategoryId.DIAGNOSTICS in visibleCategoryIds && isCategoryExpanded(SettingsCategoryId.DIAGNOSTICS)) {
+        item(key = "card_double_entry_integrity") {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = CardDefaults.outlinedCardBorder().copy(
+                    brush = androidx.compose.ui.graphics.SolidColor(
+                        if (integrityReport?.isBalanced == true) ProfitGreen.copy(alpha = 0.6f) else BorderSubtle
+                    )
+                )
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        ) {
+                            Icon(Icons.Default.Balance, contentDescription = null, tint = GoldPrimary)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Double-Entry Mathematical Integrity",
+                                color = TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        if (integrityReport != null) {
+                            val balanced = integrityReport!!.isBalanced
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (balanced) ProfitGreen.copy(alpha = 0.2f) else LossRed.copy(alpha = 0.2f))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = if (balanced) "✓ 100% BALANCED" else "⚠ VARIANCE DETECTED",
+                                    color = if (balanced) ProfitGreen else LossRed,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Real-time ledger audit verifying Σ Debits = Σ Credits across all journals, ensuring non-negative block & slab stock, and reconciling cash accounts.",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    if (integrityReport != null) {
+                        val report = integrityReport!!
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SurfaceDark)
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Total Debits", color = TextMuted, fontSize = 11.sp)
+                                CurrencyText(amount = report.totalDebits, color = SkyBlue, fontSize = 13, fontWeight = FontWeight.Bold)
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text("Total Credits", color = TextMuted, fontSize = 11.sp)
+                                CurrencyText(amount = report.totalCredits, color = SkyBlue, fontSize = 13, fontWeight = FontWeight.Bold)
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                Text("Variance (Δ)", color = TextMuted, fontSize = 11.sp)
+                                Text(
+                                    text = if (report.delta < 0.01) "Rs. 0.00 (Zero)" else "Rs. ${"%.2f".format(report.delta)}",
+                                    color = if (report.delta < 0.01) ProfitGreen else LossRed,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Accounts: ${report.accountCount} | Txns: ${report.transactionCount}", color = TextSecondary, fontSize = 11.sp)
+                            Text("Blocks: ${report.rawBlockCount} | Slabs: ${report.finishedSlabCount}", color = TextSecondary, fontSize = 11.sp)
+                        }
+
+                        if (report.issues.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text("Anomalies Found:", color = LossRed, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            report.issues.forEach { issue ->
+                                Text("• $issue", color = LossRed, fontSize = 11.sp)
+                            }
+                        } else {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text("✓ Zero variance. All ledgers, stock, and journals perfectly balanced.", color = ProfitGreen, fontSize = 11.sp)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Button(
+                        onClick = {
+                            coroutineScope.launch {
+                                isCheckingIntegrity = true
+                                integrityReport = onRunIntegrityAudit()
+                                isCheckingIntegrity = false
+                                Toast.makeText(context, "Integrity audit completed", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary),
+                        enabled = !isCheckingIntegrity
+                    ) {
+                        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = OnGoldAccent, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isCheckingIntegrity) "Auditing All Ledgers..." else "Run Deep Audit & Verify Balance",
+                            color = OnGoldAccent,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+        }
+        }
+
+        // 2b. Historical Pending-Rate Inventory Reconciliation Verification Report Card
+        if (SettingsCategoryId.DIAGNOSTICS in visibleCategoryIds && isCategoryExpanded(SettingsCategoryId.DIAGNOSTICS)) {
+        item(key = "card_pending_rate_reconciliation") {
+            val rec = activeReconciliation
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("pending_rate_reconciliation_card"),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = CardDefaults.outlinedCardBorder().copy(
+                    brush = androidx.compose.ui.graphics.SolidColor(
+                        if ((rec?.failedPendingBlocksCount ?: 0) > 0) AmberPending.copy(alpha = 0.7f) else BorderSubtle
+                    )
+                )
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = GoldPrimary)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Historical Pending-Rate Reconciliation",
+                                color = TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Verifies older Pending Rate Purchase transactions are safely linked to Block Inventory without creating duplicates or supplier payables.",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    if (rec != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SurfaceDark)
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                                Text("Found", color = TextMuted, fontSize = 11.sp)
+                                Text("${rec.missingPendingBlocksFound}", color = AmberPending, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                                Text("Restored", color = TextMuted, fontSize = 11.sp)
+                                Text("${rec.restoredPendingBlocksCount}", color = ProfitGreen, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                                Text("Skipped", color = TextMuted, fontSize = 11.sp)
+                                Text("${rec.skippedPendingBlocksCount}", color = SkyBlue, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                                Text("Failed", color = TextMuted, fontSize = 11.sp)
+                                Text(
+                                    text = "${rec.failedPendingBlocksCount}",
+                                    color = if (rec.failedPendingBlocksCount > 0) LossRed else TextSecondary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        if (rec.pendingReconciliationItems.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            rec.pendingReconciliationItems.take(12).forEach { item ->
+                                val statusColor = when (item.status) {
+                                    "RESTORED" -> ProfitGreen
+                                    "FAILED" -> LossRed
+                                    else -> SkyBlue
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 3.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(SurfaceDark)
+                                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                                        .testTag("diag_item_${item.transactionId}"),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(statusColor.copy(alpha = 0.2f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(item.status, color = statusColor, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = "Txn: ${item.transactionId} • Block #${item.blockNumber}",
+                                            color = TextPrimary,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "RawBlock ID: ${item.rawBlockId ?: "(None)"} • Status: ${item.purchaseStatus} • Linkage: ${item.inventoryLinkage}",
+                                            color = GoldLight,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        if (item.visibilityFailureReason.isNotBlank()) {
+                                            Text(
+                                                text = "Diagnosis: ${item.visibilityFailureReason}",
+                                                color = TextSecondary,
+                                                fontSize = 10.sp
+                                            )
+                                        }
+                                        Text(item.reason, color = TextMuted, fontSize = 10.sp)
+                                    }
+                                }
+                            }
+                        } else {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "✓ All pending-rate purchases are in sync with Block Inventory.",
+                                color = ProfitGreen,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = {
+                            coroutineScope.launch {
+                                isRunningReconciliation = true
+                                activeReconciliation = onRunHistoricalReconciliation()
+                                integrityReport = onRunIntegrityAudit()
+                                isRunningReconciliation = false
+                                Toast.makeText(context, "Historical reconciliation verification completed", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("btn_run_pending_reconciliation"),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated),
+                        enabled = !isRunningReconciliation
+                    ) {
+                        Text(
+                            text = if (isRunningReconciliation) "Verifying Historical Records..." else "Re-Verify Pending Rate Sync",
+                            color = GoldPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+        }
+        }
 
         // 4. Industrial Audit Trail (Real-Time Logs)
-        item {
+        if (SettingsCategoryId.DIAGNOSTICS in visibleCategoryIds && isCategoryExpanded(SettingsCategoryId.DIAGNOSTICS)) {
+        item(key = "card_operational_audit_trail") {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
@@ -2874,9 +3079,11 @@ fun IndustrialQaAndBackupsTab(
                 }
             }
         }
+        }
 
         // 5. Fresh Start / Clear Financial Records Card
-        item {
+        if (SettingsCategoryId.DIAGNOSTICS in visibleCategoryIds && isCategoryExpanded(SettingsCategoryId.DIAGNOSTICS)) {
+        item(key = "card_system_reset") {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
@@ -2930,6 +3137,7 @@ fun IndustrialQaAndBackupsTab(
                     }
                 }
             }
+        }
         }
 
         item { Spacer(modifier = Modifier.height(90.dp)) }

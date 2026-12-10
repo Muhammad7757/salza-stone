@@ -206,12 +206,12 @@ fun InvoicePreviewDialog(
                                     fontSize = 10.sp
                                 )
                                 Text(
-                                    text = "Industrial Estate Zone • Phone: +92 300 1234567",
+                                    text = "Plot 54-B Industrial Estate • Bhter Mor Taxila Wah Cantt | Phone: +92 300 4002117 | +92 310 8497786",
                                     color = TextMuted,
-                                    fontSize = 9.sp
+                                    fontSize = 8.5.sp
                                 )
                                 Text(
-                                    text = "NTN / Tax ID: 8941203-7",
+                                    text = "Email: muhammadzafarb55@gmail.com | NTN/STRN:",
                                     color = TextMuted,
                                     fontSize = 9.sp
                                 )
